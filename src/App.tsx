@@ -11,6 +11,12 @@ import {
 import { demoAccounts, demoCard, demoNotifications, demoReferenceItems, demoTransactions, demoUsage, type DemoNotification } from './demoData';
 import { apiGet, apiSend } from './api';
 
+type AmountRevisionResult = AmountRevisionPreview & {
+  cardSync?: {
+    cardName: string; oldPlannedYen: number; newPlannedYen: number;
+    updatesDefault: boolean; updatedCycleCount: number;
+  } | null;
+};
 type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'reference' | 'accounts';
 const yen = (n: number) => `${n < 0 ? '-' : ''}${Math.abs(n).toLocaleString()}円`;
 const signed = (n: number) => `${n > 0 ? '+' : ''}${yen(n)}`;
@@ -476,9 +482,9 @@ function ApiCardView({ notify, goRules, onChanged }: {
             <div className="sub">{yen(summary.recordedYen)} / {yen(summary.plannedYen)}（{summary.usagePercent}%）</div>
             <h3>このカードの利用予定額を変更</h3>
             <p className="sub">
-              利用予定額はカードごとに入力する金額です。変更すると現在周期の予定額と
+              利用予定額と定期ルールの金額は同じ金額です。変更すると現在周期の予定額、
+              定期ルールの金額（現在周期の支払い分から未来分を再生成）、
               支払い予定（利用予定額と記録済み利用額の大きい方）へ反映されます。
-              定期ルールの金額改定では上書きされません。
             </p>
             <div className="field"><label>利用予定額</label>
               <input inputMode="numeric" value={plannedInput} onChange={(e) => setPlannedInput(e.target.value)} /></div>
@@ -489,7 +495,7 @@ function ApiCardView({ notify, goRules, onChanged }: {
                 setData(res);
                 setCards((prev) => prev.map((c) => c.id === res.card.id ? res.card : c));
                 await onChanged();
-                notify(`「${res.card.name}」の利用予定額を${yen(res.card.defaultPlannedYen)}に変更しました。支払い見込みは${yen(res.summary.paymentForecastYen)}です。`);
+                notify(`「${res.card.name}」の利用予定額と定期ルールの金額を${yen(res.card.defaultPlannedYen)}に変更しました。支払い見込みは${yen(res.summary.paymentForecastYen)}です。`);
               }}>利用予定額を変更する</button>
           </section>
           <section className="grid g2">
@@ -541,6 +547,7 @@ function ApiCardView({ notify, goRules, onChanged }: {
           <p className="sub">
             すでに作ってあるカード支払いの定期ルールを、そのままカードとして登録します。
             生成済みの支払い予定がそのまま支払い行になるため、二重計上にはなりません。
+            利用予定額は定期ルールの金額と同じ金額として、両方へ保存されます。
           </p>
           <div className="field"><label>対象ルール（支出）</label>
             <select value={linkRule?.id ?? ''} onChange={(e) => setLinkRuleId(e.target.value)}>
@@ -552,7 +559,7 @@ function ApiCardView({ notify, goRules, onChanged }: {
             <select value={linkOffset} onChange={(e) => setLinkOffset(e.target.value)}>
               <option value="0">当月</option><option value="1">翌月</option><option value="2">翌々月</option>
             </select></div>
-          <div className="field"><label>利用予定額（カードごと）</label>
+          <div className="field"><label>利用予定額（毎月の支払い見込み）</label>
             <input inputMode="numeric" value={linkPlanned} onChange={(e) => setLinkPlanned(e.target.value)}
               placeholder={linkRule ? `例：${amountForDate(linkRule, todayIso())}` : ''} /></div>
           <button className="btn wide" disabled={!linkRule || !linkClosingDay} onClick={async () => {
@@ -668,7 +675,6 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
   const [isCard, setIsCard] = useState(false);
   const [closingDay, setClosingDay] = useState('15');
   const [paymentOffset, setPaymentOffset] = useState('1');
-  const [plannedAmount, setPlannedAmount] = useState('');
   const cardMode = kind === 'expense' && isCard;
   return (
     <>
@@ -689,7 +695,7 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
             {' '}クレジットカード支払い
           </label></div>
         )}
-        <div className="field"><label>{cardMode ? '金額（支払い見込みの初期値）' : '金額'}</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
+        <div className="field"><label>{cardMode ? '利用予定額（毎月の支払い見込み）' : '金額'}</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
         <div className="field"><label>{cardMode ? '支払日（毎月）' : '毎月の発生日'}</label><input inputMode="numeric" value={day} onChange={(e) => setDay(e.target.value)} /></div>
         {cardMode && (
           <>
@@ -699,12 +705,9 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
               <select value={paymentOffset} onChange={(e) => setPaymentOffset(e.target.value)}>
                 <option value="0">当月</option><option value="1">翌月</option><option value="2">翌々月</option>
               </select></div>
-            <div className="field"><label>利用予定額（このカードの予定額）</label>
-              <input inputMode="numeric" value={plannedAmount} onChange={(e) => setPlannedAmount(e.target.value)}
-                placeholder={amount ? `空欄なら金額と同じ ${amount}` : '例：120000'} /></div>
             <p className="sub">
-              利用予定額はカードごとに保持され、カード消込画面で変更できます。
-              ルールの金額は支払い見込みの初期値で、金額改定しても利用予定額は上書きされません。
+              利用予定額と支払い見込みは同じ金額として、カードと定期ルールの両方に保存されます。
+              あとでどちらから変更しても、もう一方も同じ金額に更新されます。
             </p>
           </>
         )}
@@ -738,7 +741,7 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
                   closingDay: Number(closingDay), paymentDay: Number(day),
                   paymentMonthOffset: Number(paymentOffset),
                   businessDayAdjustment: adjustment,
-                  defaultPlannedYen: plannedAmount === '' ? Number(amount) : Number(plannedAmount),
+                  defaultPlannedYen: Number(amount),
                   recurrenceRuleId: created.id,
                 });
               } catch (e) {
@@ -798,7 +801,7 @@ function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
   const selectedRuleId = rules.some((r) => r.id === ruleId) ? ruleId : (rules[0]?.id ?? '');
   const [effectiveFrom, setEffectiveFrom] = useState(addMonths(todayIso(), 6));
   const [amount, setAmount] = useState('');
-  const [preview, setPreview] = useState<AmountRevisionPreview | null>(null);
+  const [preview, setPreview] = useState<AmountRevisionResult | null>(null);
   const amountYen = Number(amount);
   const valid = Boolean(selectedRuleId) && /^\d{4}-\d{2}-\d{2}$/.test(effectiveFrom)
     && Number.isInteger(amountYen) && amountYen >= 1;
@@ -818,6 +821,7 @@ function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
       <p className="sub">
         給与の評価改定や住宅ローンの金利変更など、適用開始日以降に生成済みの予定を新しい金額で一括上書きします。
         過去分・実績・確定・個別上書きした回は変更されません。
+        カード支払いのルールでは、カードの利用予定額も同じ金額に更新されます。
       </p>
       <div className="field"><label>対象ルール</label>
         <select value={selectedRuleId} onChange={(e) => { setRuleId(e.target.value); setPreview(null); }}>
@@ -831,7 +835,7 @@ function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
         <input inputMode="numeric" value={amount} onChange={(e) => { setAmount(e.target.value); setPreview(null); }} placeholder="例：320000" /></div>
       <button className="btn ghost" disabled={!valid} onClick={async () => {
         if (demoMode) { setPreview(demoPreview()); return; }
-        setPreview(await apiSend<AmountRevisionPreview>(
+        setPreview(await apiSend<AmountRevisionResult>(
           `/api/recurrence-rules/${selectedRuleId}/amounts/preview`, 'POST', { effectiveFrom, amountYen }));
       }}>プレビュー</button>
       {preview && (
@@ -850,16 +854,26 @@ function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
             </div>
           ))}
           {preview.changes.length > 5 && <p className="sub">ほか {preview.changes.length - 5}件</p>}
-          <button className="btn wide" disabled={preview.changedCount === 0} onClick={async () => {
+          {preview.cardSync && (
+            <p className="sub">
+              カード「{preview.cardSync.cardName}」の利用予定額も同じ金額に更新されます
+              （{yen(preview.cardSync.oldPlannedYen)} → {yen(preview.cardSync.newPlannedYen)}
+              {preview.cardSync.updatedCycleCount > 0
+                ? `、現在周期を含む${preview.cardSync.updatedCycleCount}周期分` : '、次回周期から'}）。
+            </p>
+          )}
+          <button className="btn wide" disabled={preview.changedCount === 0
+            && !(preview.cardSync && preview.cardSync.oldPlannedYen !== preview.cardSync.newPlannedYen)} onClick={async () => {
             if (demoMode) {
               const result = reviseTransactionAmounts(txs, selectedRuleId, effectiveFrom, amountYen, todayIso());
               onReplaceTxs(result.transactions);
               notify(`金額改定を適用しました（デモ）：${result.changedCount}件を上書き、${result.protectedCount}件は保護されました。`);
             } else {
-              const result = await apiSend<AmountRevisionPreview & { created: number }>(
+              const result = await apiSend<AmountRevisionResult & { created: number }>(
                 `/api/recurrence-rules/${selectedRuleId}/amounts`, 'POST', { effectiveFrom, amountYen });
               await onReload();
-              notify(`金額改定を適用しました：${result.changedCount}件を上書き、${result.protectedCount}件は保護されました。`);
+              notify(`金額改定を適用しました：${result.changedCount}件を上書き、${result.protectedCount}件は保護されました。`
+                + (result.cardSync ? `カード「${result.cardSync.cardName}」の利用予定額も${yen(result.cardSync.newPlannedYen)}に更新しました。` : ''));
             }
             setPreview(null);
           }}>この内容で適用する</button>

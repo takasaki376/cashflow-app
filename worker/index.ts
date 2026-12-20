@@ -229,8 +229,9 @@ async function generateForRule(
   if (statements.length) await env.DB.batch(statements);
   // If this rule generates a card's payment rows, regeneration replaced them
   // with new ids at the rule amount: relink each open cycle to the new row
-  // and restore max(利用予定額, 記録済み). The card's planned amount itself
-  // is per-card input and is never overwritten by rule amount revisions.
+  // and restore max(利用予定額, 記録済み). 利用予定額 and the rule amount
+  // are the same value kept in two places; the revision / planned-change
+  // endpoints keep both in sync (see syncCardPlannedWithRule).
   await syncLinkedCardCycles(env, ruleId);
   return { created, protected: protect.length };
 }
@@ -250,6 +251,61 @@ function parseAmountRevision(b: { effectiveFrom?: unknown; amountYen?: unknown }
   if (!Number.isInteger(amountYen) || amountYen < 1) return null;
   return { effectiveFrom, amountYen };
 }
+
+/** Card linked to a rule, if any (one card per rule). */
+async function linkedCard(env: Env, ruleId: string): Promise<Card | null> {
+  const r = await first(env.DB,
+    'SELECT * FROM cards WHERE recurrence_rule_id=? AND is_active=1', ruleId);
+  return r ? mapCard(r) : null;
+}
+
+/**
+ * 利用予定額 and the linked rule amount are one value stored in two places
+ * (cards.default_planned_yen / cycle planned_yen and the rule amount
+ * history). This propagates a rule amount revision to the card side:
+ * default_planned_yen, plus open cycles whose payment nominal date falls in
+ * the revised range. If a later amount entry exists, cycles from that entry
+ * on keep their amount and the default is left alone.
+ */
+async function cardSyncForRevision(env: Env, rule: RecurrenceRule, effectiveFrom: string, amountYen: number) {
+  const card = await linkedCard(env, rule.id);
+  if (!card) return null;
+  const later = rule.amounts.map((a) => a.effectiveFrom).filter((d) => d > effectiveFrom).sort()[0];
+  const rows = await all(env.DB,
+    `SELECT * FROM card_billing_cycles WHERE card_id=? AND status IN ('open','closed')`, card.id);
+  const cycleIds = rows
+    .map((r) => mapCycle(r, card))
+    .filter((cy) => cy.paymentNominalDate >= effectiveFrom && (!later || cy.paymentNominalDate < later))
+    .map((cy) => cy.id);
+  return {
+    cardId: card.id, cardName: card.name,
+    oldPlannedYen: card.defaultPlannedYen, newPlannedYen: amountYen,
+    updatesDefault: !later, updatedCycleCount: cycleIds.length, cycleIds,
+  };
+}
+async function applyCardSync(env: Env, sync: Awaited<ReturnType<typeof cardSyncForRevision>>): Promise<void> {
+  if (!sync) return;
+  if (sync.updatesDefault) {
+    await run(env.DB,
+      "UPDATE cards SET default_planned_yen=?,version=version+1,updated_at=datetime('now') WHERE id=?",
+      sync.newPlannedYen, sync.cardId);
+  }
+  for (const cycleId of sync.cycleIds) {
+    await run(env.DB,
+      "UPDATE card_billing_cycles SET planned_yen=?,version=version+1,updated_at=datetime('now') WHERE id=?",
+      sync.newPlannedYen, cycleId);
+  }
+  for (const cycleId of sync.cycleIds) await syncCyclePayment(env, cycleId);
+}
+
+/** Upsert a rule amount entry (shared by revision and card planned change). */
+async function upsertRuleAmount(env: Env, ruleId: string, effectiveFrom: string, amountYen: number): Promise<void> {
+  await run(env.DB,
+    `INSERT INTO recurrence_rule_amounts (id,rule_id,effective_from,amount_yen) VALUES (?,?,?,?)
+     ON CONFLICT (rule_id, effective_from) DO UPDATE SET amount_yen=excluded.amount_yen`,
+    newId(), ruleId, effectiveFrom, amountYen);
+}
+
 app.post('/api/recurrence-rules/:id/amounts/preview', async (c) => {
   const parsed = parseAmountRevision(await c.req.json().catch(() => ({})));
   if (!parsed) return c.json({ error: 'effectiveFrom (YYYY-MM-DD) and positive integer amountYen are required' }, 400);
@@ -257,7 +313,11 @@ app.post('/api/recurrence-rules/:id/amounts/preview', async (c) => {
   if (!rule) return c.json({ error: 'rule not found' }, 404);
   const existing = (await all(c.env.DB,
     'SELECT * FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NULL', rule.id)).map(mapTx);
-  return c.json(previewAmountRevision(rule, existing, parsed.effectiveFrom, parsed.amountYen, today()));
+  const cardSync = await cardSyncForRevision(c.env, rule, parsed.effectiveFrom, parsed.amountYen);
+  return c.json({
+    ...previewAmountRevision(rule, existing, parsed.effectiveFrom, parsed.amountYen, today()),
+    cardSync: cardSync && { ...cardSync, cycleIds: undefined },
+  });
 });
 app.post('/api/recurrence-rules/:id/amounts', async (c) => {
   const parsed = parseAmountRevision(await c.req.json().catch(() => ({})));
@@ -267,12 +327,13 @@ app.post('/api/recurrence-rules/:id/amounts', async (c) => {
   const existing = (await all(c.env.DB,
     'SELECT * FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NULL', rule.id)).map(mapTx);
   const preview = previewAmountRevision(rule, existing, parsed.effectiveFrom, parsed.amountYen, today());
-  await run(c.env.DB,
-    `INSERT INTO recurrence_rule_amounts (id,rule_id,effective_from,amount_yen) VALUES (?,?,?,?)
-     ON CONFLICT (rule_id, effective_from) DO UPDATE SET amount_yen=excluded.amount_yen`,
-    newId(), rule.id, parsed.effectiveFrom, parsed.amountYen);
+  const cardSync = await cardSyncForRevision(c.env, rule, parsed.effectiveFrom, parsed.amountYen);
+  await upsertRuleAmount(c.env, rule.id, parsed.effectiveFrom, parsed.amountYen);
   const generated = await generateForRule(c.env, rule.id, 36, parsed.effectiveFrom);
-  return c.json({ ...preview, created: generated.created });
+  // Same value, second place: card 利用予定額 (and open cycles in range).
+  await applyCardSync(c.env, cardSync);
+  return c.json({ ...preview, created: generated.created,
+    cardSync: cardSync && { ...cardSync, cycleIds: undefined } });
 });
 
 // Termination: delete already-materialized future rows from a date (e.g.
@@ -318,10 +379,11 @@ app.post('/api/recurrence-rules/:id/terminate', async (c) => {
 
 // ---------- cards ----------
 // Multiple cards, each optionally linked to the recurrence rule that
-// generates its payment rows. 利用予定額 is entered per card and kept in
-// cards.default_planned_yen (source of truth) and copied to each billing
-// cycle's planned_yen. The rule amount is only the initial payment
-// forecast; revising it does not overwrite the card's planned amount.
+// generates its payment rows. 利用予定額 and the rule amount are the same
+// value shown as one field on screen and stored in two places:
+// cards.default_planned_yen (+ each cycle's planned_yen) and the rule
+// amount history. Every edit path (rule registration, linking an existing
+// rule, card planned change, amount revision) updates both sides.
 const mapCard = (r: Row): Card => ({
   id: String(r.id), name: String(r.name), paymentAccountId: String(r.payment_account_id),
   closingDay: Number(r.closing_day), paymentDay: Number(r.payment_day),
@@ -495,9 +557,28 @@ app.post('/api/cards', async (c) => {
     b.businessDayAdjustment ?? rule?.businessDayAdjustment ?? 'next',
     defaultPlannedYen, recurrenceRuleId);
   const cycleId = await ensureCurrentCycle(c.env, id);
+  if (rule && cycleId) {
+    // One field, two places: the entered 利用予定額 also becomes the rule
+    // amount from the current cycle's payment nominal date, regenerating
+    // future rows (past / actual / confirmed / overridden stay protected).
+    const card = await loadCard(c.env, id);
+    const cycleRow = await first(c.env.DB, 'SELECT * FROM card_billing_cycles WHERE id=?', cycleId);
+    if (card && cycleRow) {
+      const nominal = mapCycle(cycleRow, card).paymentNominalDate;
+      // Only write when they actually differ: an unnecessary amount entry at
+      // the payment date would shadow later revisions (later entries win).
+      if (amountForDate(rule, nominal) !== defaultPlannedYen) {
+        await upsertRuleAmount(c.env, rule.id, nominal, defaultPlannedYen);
+        await generateForRule(c.env, rule.id, 36, nominal);
+      }
+      await syncCyclePayment(c.env, cycleId);
+    }
+  }
   return c.json({ id, cycleId, card: await loadCard(c.env, id) }, 201);
 });
-/** Change a card's 利用予定額: updates the card and its current cycle. */
+/** Change a card's 利用予定額: updates the card, its current cycle, and the
+ * linked rule amount (same value, two places) from the current cycle's
+ * payment nominal date, regenerating future payment rows. */
 app.put('/api/cards/:id/planned', async (c) => {
   const b: { plannedYen?: unknown } = await c.req.json().catch(() => ({}));
   const plannedYen = Number(b.plannedYen);
@@ -514,6 +595,14 @@ app.put('/api/cards/:id/planned', async (c) => {
     await run(c.env.DB,
       "UPDATE card_billing_cycles SET planned_yen=?,version=version+1,updated_at=datetime('now') WHERE id=?",
       plannedYen, cycleId);
+    if (card.recurrenceRuleId) {
+      const cycleRow = await first(c.env.DB, 'SELECT * FROM card_billing_cycles WHERE id=?', cycleId);
+      if (cycleRow) {
+        const nominal = mapCycle(cycleRow, card).paymentNominalDate;
+        await upsertRuleAmount(c.env, card.recurrenceRuleId, nominal, plannedYen);
+        await generateForRule(c.env, card.recurrenceRuleId, 36, nominal);
+      }
+    }
     await syncCyclePayment(c.env, cycleId);
   }
   return c.json(await cycleResponse(c.env, cycleId ?? ''));

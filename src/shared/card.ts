@@ -128,10 +128,9 @@ export function cycleDatesFor(terms: CardTerms, date: ISODate): CardCycleDates {
 }
 
 /**
- * 利用予定額 for a new cycle: the amount entered per card
- * (cards.default_planned_yen). The linked recurrence rule's amount is only
- * the initial payment forecast; revising the rule amount does not change
- * the card's planned amount.
+ * 利用予定額 for a new cycle: cards.default_planned_yen. It is the same
+ * value as the linked recurrence rule's amount (one field on screen, stored
+ * in both places and kept in sync by every edit path).
  */
 export function plannedYenForCycle(card: Pick<Card, 'defaultPlannedYen'>): number {
   return card.defaultPlannedYen;

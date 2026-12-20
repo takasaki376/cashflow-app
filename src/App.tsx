@@ -78,7 +78,7 @@ export default function App() {
           ))}
         </nav>
       </aside>
-      <main className="main">
+      <main className="main" key={demoMode ? 'demo' : 'api'}>
         {demoMode && <div className="demo-banner">デモモード：APIに接続できないため仮データを表示しています。入力はこの画面内だけに反映されます。</div>}
         {message && <div className="toast" onClick={() => setMessage('')}>{message}</div>}
 
@@ -166,7 +166,8 @@ export default function App() {
         {view === 'rules' && (
           <>
             <RuleForm accounts={accounts} demoMode={demoMode} notify={setMessage}
-              onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])} />
+              onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])}
+              onReload={async () => setTxs(await apiGet<Transaction[]>('/api/transactions'))} />
             <AmountRevision txs={txs} demoMode={demoMode} notify={setMessage}
               onReplaceTxs={setTxs}
               onReload={async () => setTxs(await apiGet<Transaction[]>('/api/transactions'))} />
@@ -403,8 +404,9 @@ function EntryForm({ accounts, onSubmit }: { accounts: Account[]; onSubmit: (t: 
   );
 }
 
-function RuleForm({ accounts, demoMode, notify, onGenerated }: {
-  accounts: Account[]; demoMode: boolean; notify: (m: string) => void; onGenerated: (rows: Transaction[]) => void;
+function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
+  accounts: Account[]; demoMode: boolean; notify: (m: string) => void;
+  onGenerated: (rows: Transaction[]) => void; onReload: () => Promise<void>;
 }) {
   const [name, setName] = useState('');
   const [kind, setKind] = useState<'income' | 'expense'>('expense');
@@ -446,7 +448,8 @@ function RuleForm({ accounts, demoMode, notify, onGenerated }: {
           if (!demoMode) {
             const created = await apiSend<{ id: string }>('/api/recurrence-rules', 'POST', rule);
             const result = await apiSend<{ created: number }>(`/api/recurrence-rules/${created.id}/generate`, 'POST', { horizonMonths: 36 });
-            notify(`定期ルールを登録し、${result.created}件の予定を生成しました。`);
+            await onReload();
+            notify(`定期ルールを登録し、${result.created}件の予定を生成しました。日別残高と36か月に反映されています。`);
           } else {
             const occ = generateOccurrences(rule, addMonths(todayIso(), 36));
             onGenerated(occ.map((o, i) => occurrenceToTransaction(rule, o, `local-${Date.now()}-${i}`)));

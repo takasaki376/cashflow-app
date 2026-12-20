@@ -427,7 +427,8 @@ function ApiCardView({ notify, goRules, onChanged }: {
     () => (data ? parseUsageText(paste, data.cycle.id) : []), [paste, data]);
   const preview = useMemo(
     () => (data ? previewBulkImport(data.card.id, incoming, data.usage) : null), [data, incoming]);
-  const linkableRules = rules.filter((r) => r.kind === 'expense'
+  const linkableRules = rules.filter((r) => r.kind === 'expense' && r.isActive
+    && (!r.endDate || r.endDate >= todayIso())
     && !cards.some((c) => c.recurrenceRuleId === r.id));
   const linkRule = linkableRules.find((r) => r.id === linkRuleId) ?? linkableRules[0];
 
@@ -777,7 +778,11 @@ function useRecurrenceRuleOptions(txs: Transaction[], demoMode: boolean) {
   const loadRules = async () => {
     try {
       const rules = await apiGet<RecurrenceRule[]>('/api/recurrence-rules');
-      setApiRules(rules.map((r) => ({ id: r.id, name: r.name })));
+      // Terminated rules (end date already passed, all future rows deleted)
+      // are not offered as targets for revision / termination.
+      setApiRules(rules
+        .filter((r) => r.isActive && (!r.endDate || r.endDate >= todayIso()))
+        .map((r) => ({ id: r.id, name: r.name })));
     } catch { /* keep current list */ }
   };
   useEffect(() => { if (!demoMode) void loadRules(); }, [demoMode]);

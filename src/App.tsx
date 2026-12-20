@@ -10,7 +10,7 @@ import {
 import { demoAccounts, demoCard, demoNotifications, demoReferenceItems, demoTransactions, demoUsage, type DemoNotification } from './demoData';
 import { apiGet, apiSend } from './api';
 
-type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'reference';
+type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'reference' | 'accounts';
 const yen = (n: number) => `${n < 0 ? '-' : ''}${Math.abs(n).toLocaleString()}円`;
 const signed = (n: number) => `${n > 0 ? '+' : ''}${yen(n)}`;
 const todayIso = () => new Date().toISOString().slice(0, 10);
@@ -18,7 +18,8 @@ const NAV: { id: View; label: string }[] = [
   { id: 'home', label: 'ホーム' }, { id: 'daily', label: '日別残高' },
   { id: 'monthly', label: '36か月' }, { id: 'card', label: 'カード消込' },
   { id: 'transfer', label: '振替入力' }, { id: 'entry', label: '入出金入力' },
-  { id: 'rules', label: '定期ルール' }, { id: 'reference', label: '参考情報' },
+  { id: 'rules', label: '定期ルール' }, { id: 'accounts', label: '口座管理' },
+  { id: 'reference', label: '参考情報' },
   { id: 'notice', label: '通知' },
 ];
 
@@ -177,6 +178,11 @@ export default function App() {
               onReplaceTxs={setTxs}
               onReload={async () => setTxs(await apiGet<Transaction[]>('/api/transactions'))} />
           </>
+        )}
+        {view === 'accounts' && (
+          <AccountManager accounts={accounts} demoMode={demoMode} notify={setMessage}
+            onChange={setAccounts}
+            onReload={async () => setAccounts(await apiGet<Account[]>('/api/accounts'))} />
         )}
         {view === 'reference' && (
           <>
@@ -643,5 +649,71 @@ function RuleTermination({ txs, demoMode, notify, onReplaceTxs, onReload }: {
         </div>
       )}
     </section>
+  );
+}
+
+function AccountManager({ accounts, demoMode, notify, onChange, onReload }: {
+  accounts: Account[]; demoMode: boolean; notify: (m: string) => void;
+  onChange: (a: Account[]) => void; onReload: () => Promise<void>;
+}) {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [name, setName] = useState('');
+  const [baseDate, setBaseDate] = useState(todayIso());
+  const [baseBalance, setBaseBalance] = useState('');
+  const [minimum, setMinimum] = useState('0');
+  const reset = () => { setEditingId(null); setName(''); setBaseDate(todayIso()); setBaseBalance(''); setMinimum('0'); };
+  const startEdit = (a: Account) => {
+    setEditingId(a.id); setName(a.name); setBaseDate(a.baseDate);
+    setBaseBalance(String(a.baseBalanceYen)); setMinimum(String(a.minimumBalanceYen));
+  };
+  return (
+    <>
+      <header className="top"><div><h1>口座管理</h1>
+        <div className="sub">銀行口座と初期残高（基準日時点の残高）を登録します。残高見込みは基準残高に入出金予定を積み上げて計算します。</div></div></header>
+      <section className="card">
+        <h2>登録済み口座</h2>
+        {accounts.map((a) => (
+          <div key={a.id} className="row stack-mobile">
+            <span><b>{a.name}</b><br />
+              <span className="sub">基準日 {a.baseDate}／初期残高 {yen(a.baseBalanceYen)}／最低残高 {yen(a.minimumBalanceYen)}</span></span>
+            <button className="btn" onClick={() => startEdit(a)}>編集</button>
+          </div>
+        ))}
+        {accounts.length === 0 && <div className="sub">口座がまだありません。下のフォームから登録してください。</div>}
+      </section>
+      <section className="card narrow">
+        <h2>{editingId ? '口座を編集' : '口座を追加'}</h2>
+        <div className="field"><label>銀行名・口座名</label>
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="例：楽天銀行" /></div>
+        <div className="field"><label>基準日（初期残高の日付）</label>
+          <input type="date" value={baseDate} onChange={(e) => setBaseDate(e.target.value)} /></div>
+        <div className="field"><label>初期残高（基準日の終わり時点）</label>
+          <input inputMode="numeric" value={baseBalance} onChange={(e) => setBaseBalance(e.target.value)} placeholder="例：500000" /></div>
+        <div className="field"><label>最低残高（下回ると警告・通知）</label>
+          <input inputMode="numeric" value={minimum} onChange={(e) => setMinimum(e.target.value)} /></div>
+        <button className="btn wide" disabled={!name.trim() || !baseDate || baseBalance === ''} onClick={async () => {
+          const body = {
+            name: name.trim(), baseDate, baseBalanceYen: Number(baseBalance),
+            minimumBalanceYen: Number(minimum || 0),
+            displayOrder: editingId ? (accounts.find((a) => a.id === editingId)?.displayOrder ?? 0) : accounts.length,
+            isActive: true,
+          };
+          if (!demoMode) {
+            try {
+              if (editingId) await apiSend(`/api/accounts/${editingId}`, 'PUT', body);
+              else await apiSend('/api/accounts', 'POST', body);
+            } catch (e) { notify(e instanceof Error ? e.message : '登録できませんでした。'); return; }
+            await onReload();
+          } else if (editingId) {
+            onChange(accounts.map((a) => a.id === editingId ? { ...a, ...body } : a));
+          } else {
+            onChange([...accounts, { id: `local-acc-${Date.now()}`, ...body }]);
+          }
+          notify(editingId ? `「${body.name}」を更新しました。` : `「${body.name}」を登録しました。日別残高と36か月に反映されます。`);
+          reset();
+        }}>{editingId ? '更新する' : '登録する'}</button>
+        {editingId && <button className="btn wide" onClick={reset}>編集をやめる</button>}
+      </section>
+    </>
   );
 }

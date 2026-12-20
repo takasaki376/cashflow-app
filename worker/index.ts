@@ -62,6 +62,11 @@ const today = (): string => new Date().toISOString().slice(0, 10);
 app.get('/api/accounts', async (c) => c.json(await loadAccounts(c.env)));
 app.post('/api/accounts', async (c) => {
   const b = await c.req.json<Row>();
+  const dup = await first(c.env.DB, 'SELECT id FROM accounts WHERE name=? AND is_active=1', String(b.name ?? '').trim());
+  if (dup) {
+    return c.json({ error: 'duplicate_account', existingId: String(dup.id),
+      message: `「${b.name}」は登録済みです。同じ口座のため、更新対象外として登録しませんでした。初期残高を直す場合は口座管理で編集してください。` }, 409);
+  }
   const id = newId();
   await run(c.env.DB,
     `INSERT INTO accounts (id,name,display_order,base_date,base_balance_yen,minimum_balance_yen,note)

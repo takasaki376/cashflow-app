@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries } from './balance';
-import { BusinessCalendar, equinoxDay, holidaySetForYear } from './holidays';
+import {
+  BusinessCalendar, JAPAN_HOLIDAY_RULES, describeHolidayRule, equinoxDay, holidayListForYear,
+  holidaySetForYear, validateHolidayException, validateHolidayRule,
+} from './holidays';
 import { generateOccurrences, isSameRecurrenceRule, planRegeneration, previewAmountRevision, previewTermination, reviseTransactionAmounts, terminateTransactions } from './recurrence';
 import { cycleDatesFor, isCardTerminated, parseUsageText, paymentNominalDateFor, plannedYenForCycle, previewBulkImport, summarizeCycle } from './card';
 import type { Account, RecurrenceRule, Transaction } from './types';
@@ -89,6 +92,59 @@ describe('business calendar', () => {
     ]);
     expect(withException.has('2027-05-06')).toBe(true);
     expect(withException.has('2027-05-03')).toBe(false);
+  });
+  it('lists named holidays including substitute, citizens and bank holidays', () => {
+    const list = holidayListForYear(2027);
+    const byDate = new Map(list.map((h) => [h.date, h]));
+    expect(byDate.get('2027-01-01')).toMatchObject({ name: '元日', kind: 'rule' });
+    expect(byDate.get('2027-03-22')).toMatchObject({ name: '振替休日', kind: 'substitute' });
+    expect(byDate.get('2027-12-31')).toMatchObject({ name: '銀行休業日', kind: 'bank' });
+    expect(byDate.get('2027-01-02')?.kind).toBe('bank');
+    // Sorted, and identical to the date set used for business-day judgement.
+    expect(list.map((h) => h.date)).toEqual([...holidaySetForYear(2027)].sort());
+  });
+  it('reflects user rules and exceptions in the named list', () => {
+    const rules = [...JAPAN_HOLIDAY_RULES,
+      { name: '会社休業日', ruleType: 'fixed' as const, month: 8, day: 13 },
+      { name: '無効ルール', ruleType: 'fixed' as const, month: 8, day: 14, isActive: false }];
+    const list = holidayListForYear(2027, rules, [
+      { date: '2027-05-03', exceptionType: 'make_business_day' },
+      { date: '2027-12-30', exceptionType: 'add_holiday', name: '臨時休業' },
+    ]);
+    const byDate = new Map(list.map((h) => [h.date, h]));
+    expect(byDate.get('2027-08-13')?.name).toBe('会社休業日');
+    expect(byDate.has('2027-08-14')).toBe(false);
+    expect(byDate.has('2027-05-03')).toBe(false); // 憲法記念日を営業日に戻した
+    expect(byDate.get('2027-12-30')).toMatchObject({ name: '臨時休業', kind: 'exception' });
+  });
+  it('describes rule conditions for the maintenance screen', () => {
+    expect(describeHolidayRule(JAPAN_HOLIDAY_RULES[0])).toBe('毎年1月1日');
+    expect(describeHolidayRule({ name: '成人の日', ruleType: 'nth_weekday', month: 1, weekday: 1, nth: 2 }))
+      .toBe('1月の第2月曜日');
+    expect(describeHolidayRule({ name: 'x', ruleType: 'last_weekday', month: 8, weekday: 5 }))
+      .toBe('8月の最終金曜日');
+    expect(describeHolidayRule({ name: '天皇誕生日', ruleType: 'fixed', month: 2, day: 23, validFromYear: 2020 }))
+      .toBe('毎年2月23日（2020年〜年）');
+  });
+  it('validates holiday rules and exceptions', () => {
+    expect(validateHolidayRule({ name: '会社休業日', ruleType: 'fixed', month: 8, day: 13 })).toBeNull();
+    expect(validateHolidayRule({ name: 'x', ruleType: 'fixed', month: 2, day: 29 })).toBeNull(); // leap years only
+    expect(validateHolidayRule({ name: 'x', ruleType: 'fixed', month: 4, day: 31 })).toContain('存在しない');
+    expect(validateHolidayRule({ name: '', ruleType: 'fixed', month: 1, day: 1 })).toContain('名前');
+    expect(validateHolidayRule({ name: 'x', ruleType: 'nth_weekday', month: 13, weekday: 1, nth: 2 })).toContain('月');
+    expect(validateHolidayRule({ name: 'x', ruleType: 'nth_weekday', month: 1, weekday: 1, nth: 6 })).toContain('第○');
+    expect(validateHolidayRule({ name: 'x', ruleType: 'specific_date', specificDate: '2027-02-30' })).toContain('実在');
+    expect(validateHolidayRule({ name: 'x', ruleType: 'fixed', month: 7, day: 24, validFromYear: 2029, validToYear: 2028 }))
+      .toContain('有効期間');
+    expect(validateHolidayRule({ name: 'x', ruleType: 'specific_date', specificDate: '2028-07-24', validToYear: 2027 }))
+      .toContain('有効期間の外');
+    expect(validateHolidayException({ date: '2027-12-30', exceptionType: 'add_holiday' })).toBeNull();
+    expect(validateHolidayException({ date: '2027-13-01', exceptionType: 'add_holiday' })).toContain('実在');
+  });
+  it('applies a Feb 29 fixed rule only in leap years', () => {
+    const rules = [{ name: 'うるう日', ruleType: 'fixed' as const, month: 2, day: 29 }];
+    expect(holidaySetForYear(2028, rules, [], false).has('2028-02-29')).toBe(true);
+    expect([...holidaySetForYear(2027, rules, [], false)].some((d) => d.startsWith('2027-02'))).toBe(false);
   });
 });
 

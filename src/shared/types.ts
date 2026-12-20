@@ -69,6 +69,7 @@ export interface HolidayRule {
   isActive?: boolean;
 }
 export interface HolidayException {
+  id?: string;
   date: ISODate;
   exceptionType: 'add_holiday' | 'make_business_day';
   name?: string;

@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import { all, first, newId, run, type Env } from './db';
 import {
   BusinessCalendar, JAPAN_HOLIDAY_RULES, addDays, addMonths, amountForDate, balanceOn,
-  cycleDatesFor, findShortage,
+  cycleDatesFor, findShortage, holidayListForYear, validateHolidayException,
+  validateHolidayRule,
   generateOccurrences, isCardTerminated, isSameRecurrenceRule, monthlySummaries,
   occurrenceToTransaction, paymentNominalDateFor, planRegeneration, plannedYenForCycle,
   previewAmountRevision, previewBulkImport, previewTermination, summarizeCycle, usageDedupeKey,
@@ -62,6 +63,23 @@ async function loadTransactions(env: Env): Promise<Transaction[]> {
 }
 const today = (): string => new Date().toISOString().slice(0, 10);
 
+const mapHolidayRule = (r: Row): HolidayRule => ({
+  id: String(r.id), name: String(r.name), ruleType: r.rule_type as HolidayRule['ruleType'],
+  month: r.month == null ? undefined : Number(r.month),
+  day: r.day == null ? undefined : Number(r.day),
+  weekday: r.weekday == null ? undefined : Number(r.weekday),
+  nth: r.nth == null ? undefined : Number(r.nth),
+  specificDate: (r.specific_date as string) ?? undefined,
+  validFromYear: r.valid_from_year == null ? undefined : Number(r.valid_from_year),
+  validToYear: r.valid_to_year == null ? undefined : Number(r.valid_to_year),
+  isActive: Number(r.is_active) === 1,
+});
+const mapHolidayException = (r: Row): HolidayException => ({
+  id: String(r.id), date: String(r.date),
+  exceptionType: r.exception_type as HolidayException['exceptionType'],
+  name: (r.name as string) ?? undefined,
+});
+
 /**
  * Business calendar including user-registered holiday rules/exceptions.
  * Saving a holiday rule alone must not leave generated rows on the old
@@ -70,23 +88,11 @@ const today = (): string => new Date().toISOString().slice(0, 10);
  */
 async function loadCalendar(env: Env): Promise<BusinessCalendar> {
   const ruleRows = await all(env.DB, 'SELECT * FROM holiday_rules WHERE is_active=1');
-  const rules: HolidayRule[] = ruleRows.map((r) => ({
-    id: String(r.id), name: String(r.name), ruleType: r.rule_type as HolidayRule['ruleType'],
-    month: r.month == null ? undefined : Number(r.month),
-    day: r.day == null ? undefined : Number(r.day),
-    weekday: r.weekday == null ? undefined : Number(r.weekday),
-    nth: r.nth == null ? undefined : Number(r.nth),
-    specificDate: (r.specific_date as string) ?? undefined,
-    validFromYear: r.valid_from_year == null ? undefined : Number(r.valid_from_year),
-    validToYear: r.valid_to_year == null ? undefined : Number(r.valid_to_year),
-    isActive: true,
-  }));
   const exRows = await all(env.DB, 'SELECT * FROM holiday_exceptions');
-  const exceptions: HolidayException[] = exRows.map((r) => ({
-    date: String(r.date), exceptionType: r.exception_type as HolidayException['exceptionType'],
-    name: (r.name as string) ?? undefined,
-  }));
-  return new BusinessCalendar([...JAPAN_HOLIDAY_RULES, ...rules], exceptions);
+  return new BusinessCalendar(
+    [...JAPAN_HOLIDAY_RULES, ...ruleRows.map(mapHolidayRule)],
+    exRows.map(mapHolidayException),
+  );
 }
 
 // ---------- accounts / categories ----------
@@ -845,37 +851,115 @@ app.post('/api/balance-checks', async (c) => {
 });
 app.get('/api/holidays', async (c) => {
   const year = Number(c.req.query('year') ?? new Date().getFullYear());
-  const calendar = await loadCalendar(c.env);
-  const dates: string[] = [];
-  for (let d = `${year}-01-01`; d.startsWith(String(year)); d = addDays(d, 1)) {
-    if (calendar.isHoliday(d)) dates.push(d);
+  if (!Number.isInteger(year) || year < 1900 || year > 2200) {
+    return c.json({ error: 'invalid_year', message: '年は1900〜2200で指定してください。' }, 400);
   }
-  return c.json({ year, dates });
+  const ruleRows = await all(c.env.DB, 'SELECT * FROM holiday_rules WHERE is_active=1');
+  const exRows = await all(c.env.DB, 'SELECT * FROM holiday_exceptions');
+  const holidays = holidayListForYear(
+    year,
+    [...JAPAN_HOLIDAY_RULES, ...ruleRows.map(mapHolidayRule)],
+    exRows.map(mapHolidayException),
+  );
+  return c.json({ year, dates: holidays.map((h) => h.date), holidays });
 });
 /** After a holiday change, regenerate future rows so dates stay in sync. */
 async function regenerateAllRules(env: Env): Promise<void> {
   const rules = await all(env.DB, 'SELECT id FROM recurrence_rules WHERE is_active=1');
   for (const r of rules) await generateForRule(env, String(r.id), 36);
 }
-app.get('/api/holiday-rules', async (c) => c.json(await all(c.env.DB, 'SELECT * FROM holiday_rules')));
+
+/** Normalize + validate a holiday-rule request body. */
+function parseHolidayRuleBody(b: Row): { rule: HolidayRule } | { error: string } {
+  const num = (v: unknown): number | undefined =>
+    v === null || v === undefined || v === '' ? undefined : Number(v);
+  const rule: HolidayRule = {
+    name: typeof b.name === 'string' ? b.name.trim() : '',
+    ruleType: b.ruleType as HolidayRule['ruleType'],
+    month: num(b.month), day: num(b.day), weekday: num(b.weekday), nth: num(b.nth),
+    specificDate: typeof b.specificDate === 'string' && b.specificDate ? b.specificDate : undefined,
+    validFromYear: num(b.validFromYear), validToYear: num(b.validToYear),
+    isActive: b.isActive === undefined ? true : Boolean(b.isActive),
+  };
+  // Drop fields that do not belong to the chosen type so stale values
+  // from a type switch never linger in the DB.
+  if (rule.ruleType === 'fixed') { rule.weekday = undefined; rule.nth = undefined; rule.specificDate = undefined; }
+  if (rule.ruleType === 'nth_weekday') { rule.day = undefined; rule.specificDate = undefined; }
+  if (rule.ruleType === 'last_weekday') { rule.day = undefined; rule.nth = undefined; rule.specificDate = undefined; }
+  if (rule.ruleType === 'specific_date') {
+    rule.month = undefined; rule.day = undefined; rule.weekday = undefined; rule.nth = undefined;
+  }
+  const error = validateHolidayRule(rule);
+  return error ? { error } : { rule };
+}
+
+app.get('/api/holiday-rules', async (c) => c.json(
+  (await all(c.env.DB, 'SELECT * FROM holiday_rules ORDER BY created_at, name')).map(mapHolidayRule)));
 app.post('/api/holiday-rules', async (c) => {
-  const b = await c.req.json<Row>();
+  const parsed = parseHolidayRuleBody(await c.req.json<Row>().catch(() => ({})));
+  if ('error' in parsed) return c.json({ error: 'invalid_holiday_rule', message: parsed.error }, 400);
+  const r = parsed.rule;
   const id = newId();
   await run(c.env.DB,
-    `INSERT INTO holiday_rules (id,name,rule_type,month,day,weekday,nth,specific_date,valid_from_year,valid_to_year)
-     VALUES (?,?,?,?,?,?,?,?,?,?)`,
-    id, b.name, b.ruleType, b.month ?? null, b.day ?? null, b.weekday ?? null, b.nth ?? null,
-    b.specificDate ?? null, b.validFromYear ?? null, b.validToYear ?? null);
+    `INSERT INTO holiday_rules (id,name,rule_type,month,day,weekday,nth,specific_date,valid_from_year,valid_to_year,is_active)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    id, r.name, r.ruleType, r.month ?? null, r.day ?? null, r.weekday ?? null, r.nth ?? null,
+    r.specificDate ?? null, r.validFromYear ?? null, r.validToYear ?? null, r.isActive ? 1 : 0);
   await regenerateAllRules(c.env);
-  return c.json({ id }, 201);
+  return c.json({ ...r, id }, 201);
 });
+app.put('/api/holiday-rules/:id', async (c) => {
+  const existing = await first(c.env.DB, 'SELECT * FROM holiday_rules WHERE id=?', c.req.param('id'));
+  if (!existing) return c.json({ error: 'not_found', message: '対象の休日ルールが見つかりません。' }, 404);
+  const parsed = parseHolidayRuleBody(await c.req.json<Row>().catch(() => ({})));
+  if ('error' in parsed) return c.json({ error: 'invalid_holiday_rule', message: parsed.error }, 400);
+  const r = parsed.rule;
+  await run(c.env.DB,
+    `UPDATE holiday_rules SET name=?,rule_type=?,month=?,day=?,weekday=?,nth=?,specific_date=?,
+       valid_from_year=?,valid_to_year=?,is_active=?,updated_at=datetime('now') WHERE id=?`,
+    r.name, r.ruleType, r.month ?? null, r.day ?? null, r.weekday ?? null, r.nth ?? null,
+    r.specificDate ?? null, r.validFromYear ?? null, r.validToYear ?? null, r.isActive ? 1 : 0,
+    c.req.param('id'));
+  await regenerateAllRules(c.env);
+  return c.json({ ...r, id: c.req.param('id') });
+});
+app.delete('/api/holiday-rules/:id', async (c) => {
+  const existing = await first(c.env.DB, 'SELECT * FROM holiday_rules WHERE id=?', c.req.param('id'));
+  if (!existing) return c.json({ error: 'not_found', message: '対象の休日ルールが見つかりません。' }, 404);
+  await run(c.env.DB, 'DELETE FROM holiday_rules WHERE id=?', c.req.param('id'));
+  await regenerateAllRules(c.env);
+  return c.json({ ok: true });
+});
+
+app.get('/api/holiday-exceptions', async (c) => c.json(
+  (await all(c.env.DB, 'SELECT * FROM holiday_exceptions ORDER BY date, created_at')).map(mapHolidayException)));
 app.post('/api/holiday-exceptions', async (c) => {
-  const b = await c.req.json<Row>();
+  const b = await c.req.json<Row>().catch(() => ({} as Row));
+  const ex: HolidayException = {
+    date: typeof b.date === 'string' ? b.date : '',
+    exceptionType: b.exceptionType as HolidayException['exceptionType'],
+    name: typeof b.name === 'string' && b.name.trim() ? b.name.trim() : undefined,
+  };
+  const error = validateHolidayException(ex);
+  if (error) return c.json({ error: 'invalid_holiday_exception', message: error }, 400);
+  const duplicate = await first(c.env.DB,
+    'SELECT id FROM holiday_exceptions WHERE date=? AND exception_type=?', ex.date, ex.exceptionType);
+  if (duplicate) {
+    return c.json({ error: 'duplicate', message: '同じ日付・種別の例外が既に登録されています。' }, 409);
+  }
   const id = newId();
   await run(c.env.DB, 'INSERT INTO holiday_exceptions (id,date,exception_type,name,note) VALUES (?,?,?,?,?)',
-    id, b.date, b.exceptionType, b.name ?? null, b.note ?? null);
+    id, ex.date, ex.exceptionType, ex.name ?? null,
+    typeof b.note === 'string' ? b.note : null);
   await regenerateAllRules(c.env);
-  return c.json({ id }, 201);
+  return c.json({ ...ex, id }, 201);
+});
+app.delete('/api/holiday-exceptions/:id', async (c) => {
+  const existing = await first(c.env.DB, 'SELECT * FROM holiday_exceptions WHERE id=?', c.req.param('id'));
+  if (!existing) return c.json({ error: 'not_found', message: '対象の休日例外が見つかりません。' }, 404);
+  await run(c.env.DB, 'DELETE FROM holiday_exceptions WHERE id=?', c.req.param('id'));
+  await regenerateAllRules(c.env);
+  return c.json({ ok: true });
 });
 
 // ---------- dashboard ----------

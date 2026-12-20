@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   addMonths, addMonthsToYm, balanceOn, dailyBalances, expandMovements, findShortage,
-  amountForDate, generateOccurrences, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
+  JAPAN_HOLIDAY_RULES, WEEKDAY_NAMES, amountForDate, describeHolidayRule, generateOccurrences,
+  holidayListForYear, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
   previewAmountRevision, previewBulkImport, previewTermination, reviseTransactionAmounts,
-  summarizeCycle, terminateTransactions,
+  summarizeCycle, terminateTransactions, validateHolidayException, validateHolidayRule, weekday,
   type Account, type AmountRevisionPreview, type Card, type CardBillingCycle,
-  type CardCycleSummary, type CardUsageItem, type RecurrenceRule,
+  type CardCycleSummary, type CardUsageItem, type HolidayEntry, type HolidayException,
+  type HolidayRule, type HolidayRuleType, type RecurrenceRule,
   type TerminationPreview, type Transaction,
 } from './shared';
 import { demoAccounts, demoCard, demoNotifications, demoReferenceItems, demoTransactions, demoUsage, type DemoNotification } from './demoData';
@@ -17,7 +19,7 @@ type AmountRevisionResult = AmountRevisionPreview & {
     updatesDefault: boolean; updatedCycleCount: number;
   } | null;
 };
-type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'reference' | 'accounts';
+type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'reference' | 'accounts' | 'holidays';
 const yen = (n: number) => `${n < 0 ? '-' : ''}${Math.abs(n).toLocaleString()}円`;
 const signed = (n: number) => `${n > 0 ? '+' : ''}${yen(n)}`;
 const todayIso = () => new Date().toISOString().slice(0, 10);
@@ -26,12 +28,14 @@ const NAV: { id: View; label: string }[] = [
   { id: 'monthly', label: '36か月' }, { id: 'card', label: 'カード消込' },
   { id: 'transfer', label: '振替入力' }, { id: 'entry', label: '入出金入力' },
   { id: 'rules', label: '定期ルール' }, { id: 'accounts', label: '口座管理' },
+  { id: 'holidays', label: '休日条件' },
   { id: 'reference', label: '参考情報' },
   { id: 'notice', label: '通知' },
 ];
 
 export default function App() {
   const [view, setView] = useState<View>('home');
+  const [showMoreNav, setShowMoreNav] = useState(false);
   const [demoMode, setDemoMode] = useState(true);
   const [accounts, setAccounts] = useState<Account[]>(demoAccounts);
   const [txs, setTxs] = useState<Transaction[]>(demoTransactions);
@@ -234,6 +238,9 @@ export default function App() {
             onChange={setAccounts}
             onReload={async () => setAccounts(await apiGet<Account[]>('/api/accounts'))} />
         )}
+        {view === 'holidays' && (
+          <HolidayManager demoMode={demoMode} notify={setMessage} onChanged={reloadTxsAndCards} />
+        )}
         {view === 'reference' && (
           <>
             <header className="top"><div><h1>参考情報</h1><div className="sub">残高計算には入りません。必要なものだけ概算予定へ変換できます。</div></div></header>
@@ -268,11 +275,23 @@ export default function App() {
           </>
         )}
       </main>
+      {showMoreNav && (
+        <div className="moremenu">
+          {NAV.slice(4).map((n) => (
+            <button key={n.id} className={view === n.id ? 'on' : ''}
+              onClick={() => { setView(n.id); setShowMoreNav(false); }}>
+              {n.label}{n.id === 'notice' && unread > 0 ? `（${unread}）` : ''}
+            </button>
+          ))}
+        </div>
+      )}
       <nav className="bottomnav">
         {NAV.slice(0, 4).map((n) => (
-          <button key={n.id} className={view === n.id ? 'on' : ''} onClick={() => setView(n.id)}>{n.label}</button>
+          <button key={n.id} className={view === n.id ? 'on' : ''}
+            onClick={() => { setView(n.id); setShowMoreNav(false); }}>{n.label}</button>
         ))}
-        <button className={view === 'notice' ? 'on' : ''} onClick={() => setView('notice')}>通知{unread > 0 ? `(${unread})` : ''}</button>
+        <button className={showMoreNav || NAV.slice(4).some((n) => n.id === view) ? 'on' : ''}
+          onClick={() => setShowMoreNav((v) => !v)}>その他{unread > 0 ? `(${unread})` : ''}</button>
       </nav>
     </div>
   );
@@ -1053,6 +1072,265 @@ function AccountManager({ accounts, demoMode, notify, onChange, onReload }: {
           reset();
         }}>{editingId ? '更新する' : '登録する'}</button>
         {editingId && <button className="btn wide" onClick={reset}>編集をやめる</button>}
+      </section>
+    </>
+  );
+}
+
+const HOLIDAY_RULE_TYPE_LABELS: Record<HolidayRuleType, string> = {
+  fixed: '固定日（毎年○月○日）',
+  nth_weekday: '第○曜日（○月の第□△曜日）',
+  last_weekday: '最終○曜日（○月の最終△曜日）',
+  specific_date: '特定日（その日だけ）',
+};
+
+/**
+ * 休日条件のメンテナンス画面。組み込みの日本の祝日は読み取り専用で、
+ * 追加ルールと例外だけを登録・編集・削除できる。変更後はサーバー側で
+ * 未来分が再生成されるため、取引一覧も再取得して日別残高へ反映する。
+ */
+function HolidayManager({ demoMode, notify, onChanged }: {
+  demoMode: boolean; notify: (m: string) => void; onChanged: () => Promise<void>;
+}) {
+  const [rules, setRules] = useState<HolidayRule[]>([]);
+  const [exceptions, setExceptions] = useState<HolidayException[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [year, setYear] = useState(new Date().getFullYear());
+  const [preview, setPreview] = useState<HolidayEntry[]>(() => holidayListForYear(new Date().getFullYear()));
+  // Rule form
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [name, setName] = useState('');
+  const [ruleType, setRuleType] = useState<HolidayRuleType>('fixed');
+  const [month, setMonth] = useState('1');
+  const [day, setDay] = useState('1');
+  const [weekdayInput, setWeekdayInput] = useState('1');
+  const [nth, setNth] = useState('1');
+  const [specificDate, setSpecificDate] = useState('');
+  const [validFromYear, setValidFromYear] = useState('');
+  const [validToYear, setValidToYear] = useState('');
+  const [isActive, setIsActive] = useState(true);
+  // Exception form
+  const [exDate, setExDate] = useState('');
+  const [exType, setExType] = useState<HolidayException['exceptionType']>('add_holiday');
+  const [exName, setExName] = useState('');
+
+  async function loadPreview(y: number) {
+    if (demoMode) { setPreview(holidayListForYear(y)); return; }
+    const res = await apiGet<{ year: number; holidays: HolidayEntry[] }>(`/api/holidays?year=${y}`);
+    setPreview(res.holidays);
+  }
+  async function loadAll(y = year) {
+    const [r, ex] = await Promise.all([
+      apiGet<HolidayRule[]>('/api/holiday-rules'),
+      apiGet<HolidayException[]>('/api/holiday-exceptions'),
+    ]);
+    setRules(r); setExceptions(ex); setLoaded(true);
+    await loadPreview(y);
+  }
+  useEffect(() => {
+    if (!demoMode) void loadAll().catch(() => notify('休日条件を読み込めませんでした。'));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [demoMode]);
+
+  /** After a change the server regenerated future rows: reload both sides. */
+  async function afterChange(message: string) {
+    await loadAll();
+    await onChanged();
+    notify(`${message}未来の入出金予定を再生成し、日別残高へ反映しました。`);
+  }
+  const resetForm = () => {
+    setEditingId(null); setName(''); setRuleType('fixed'); setMonth('1'); setDay('1');
+    setWeekdayInput('1'); setNth('1'); setSpecificDate('');
+    setValidFromYear(''); setValidToYear(''); setIsActive(true);
+  };
+  const startEdit = (r: HolidayRule) => {
+    setEditingId(r.id ?? null); setName(r.name); setRuleType(r.ruleType);
+    setMonth(String(r.month ?? 1)); setDay(String(r.day ?? 1));
+    setWeekdayInput(String(r.weekday ?? 1)); setNth(String(r.nth ?? 1));
+    setSpecificDate(r.specificDate ?? '');
+    setValidFromYear(r.validFromYear ? String(r.validFromYear) : '');
+    setValidToYear(r.validToYear ? String(r.validToYear) : '');
+    setIsActive(r.isActive !== false);
+  };
+  const formRule = (): HolidayRule => ({
+    name: name.trim(), ruleType,
+    month: ruleType === 'specific_date' ? undefined : Number(month),
+    day: ruleType === 'fixed' ? Number(day) : undefined,
+    weekday: ruleType === 'nth_weekday' || ruleType === 'last_weekday' ? Number(weekdayInput) : undefined,
+    nth: ruleType === 'nth_weekday' ? Number(nth) : undefined,
+    specificDate: ruleType === 'specific_date' ? specificDate : undefined,
+    validFromYear: validFromYear ? Number(validFromYear) : undefined,
+    validToYear: validToYear ? Number(validToYear) : undefined,
+    isActive,
+  });
+
+  return (
+    <>
+      <header className="top"><div><h1>休日条件</h1>
+        <div className="sub">営業日の判定に使う休日を管理します。変更すると未来の入出金予定が再生成され、日別残高へ反映されます（過去分・実績・確定・個別上書きは変わりません）。</div></div></header>
+      {demoMode && (
+        <div className="card warn">デモモードのため、組み込みルールと年別プレビューの表示のみです。追加ルール・例外の登録はAPI接続時にできます。</div>
+      )}
+
+      <section className="card">
+        <h2>組み込みの日本の祝日（読み取り専用）</h2>
+        {JAPAN_HOLIDAY_RULES.map((r) => (
+          <div key={r.name} className="row stack-mobile">
+            <span><b>{r.name}</b></span><span className="sub">{describeHolidayRule(r)}</span>
+          </div>
+        ))}
+        <div className="row stack-mobile"><span><b>春分の日・秋分の日</b></span><span className="sub">毎年の日付を自動計算</span></div>
+        <div className="row stack-mobile"><span><b>振替休日</b></span><span className="sub">祝日が日曜日のとき、次の平日を休日にする</span></div>
+        <div className="row stack-mobile"><span><b>国民の休日</b></span><span className="sub">平日が祝日に挟まれたとき、その平日を休日にする</span></div>
+        <div className="row stack-mobile"><span><b>銀行休業日</b></span><span className="sub">毎年12月31日〜1月3日</span></div>
+      </section>
+
+      {!demoMode && (
+        <>
+          <section className="card">
+            <h2>追加ルール</h2>
+            <p className="sub">会社の休業日や、特定年だけ変わる祝日（オリンピック年など）を追加できます。有効期間を指定すると、その年だけ適用されます。</p>
+            {loaded && rules.length === 0 && <div className="sub">追加ルールはまだありません。下のフォームから登録してください。</div>}
+            {rules.map((r) => (
+              <div key={r.id} className="row stack-mobile">
+                <span><b>{r.name}</b>{r.isActive === false && <span className="badge warnb">無効</span>}<br />
+                  <span className="sub">{HOLIDAY_RULE_TYPE_LABELS[r.ruleType]}：{describeHolidayRule(r)}</span></span>
+                <span>
+                  <button className="btn ghost" onClick={() => startEdit(r)}>編集</button>{' '}
+                  <button className="btn ghost" onClick={async () => {
+                    try {
+                      await apiSend(`/api/holiday-rules/${r.id}`, 'PUT', { ...r, isActive: r.isActive === false });
+                    } catch (e) { notify(e instanceof Error ? e.message : '変更できませんでした。'); return; }
+                    await afterChange(`「${r.name}」を${r.isActive === false ? '有効' : '無効'}にしました。`);
+                  }}>{r.isActive === false ? '有効にする' : '無効にする'}</button>{' '}
+                  <button className="btn ghost" onClick={async () => {
+                    if (!window.confirm(`追加ルール「${r.name}」を削除しますか？`)) return;
+                    try { await apiSend(`/api/holiday-rules/${r.id}`, 'DELETE'); }
+                    catch (e) { notify(e instanceof Error ? e.message : '削除できませんでした。'); return; }
+                    if (editingId === r.id) resetForm();
+                    await afterChange(`「${r.name}」を削除しました。`);
+                  }}>削除</button>
+                </span>
+              </div>
+            ))}
+          </section>
+
+          <section className="card narrow">
+            <h2>{editingId ? '追加ルールを編集' : '追加ルールを登録'}</h2>
+            <div className="field"><label>名前</label>
+              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="例：会社休業日" /></div>
+            <div className="field"><label>種別</label>
+              <select value={ruleType} onChange={(e) => setRuleType(e.target.value as HolidayRuleType)}>
+                {(Object.keys(HOLIDAY_RULE_TYPE_LABELS) as HolidayRuleType[]).map((t) => (
+                  <option key={t} value={t}>{HOLIDAY_RULE_TYPE_LABELS[t]}</option>
+                ))}
+              </select></div>
+            {ruleType !== 'specific_date' && (
+              <div className="field"><label>月</label>
+                <select value={month} onChange={(e) => setMonth(e.target.value)}>
+                  {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                    <option key={m} value={m}>{m}月</option>
+                  ))}
+                </select></div>
+            )}
+            {ruleType === 'fixed' && (
+              <div className="field"><label>日</label>
+                <input inputMode="numeric" value={day} onChange={(e) => setDay(e.target.value)} placeholder="例：15" /></div>
+            )}
+            {(ruleType === 'nth_weekday' || ruleType === 'last_weekday') && (
+              <div className="field"><label>曜日</label>
+                <select value={weekdayInput} onChange={(e) => setWeekdayInput(e.target.value)}>
+                  {WEEKDAY_NAMES.map((w, i) => <option key={w} value={i}>{w}曜日</option>)}
+                </select></div>
+            )}
+            {ruleType === 'nth_weekday' && (
+              <div className="field"><label>第○（1〜5）</label>
+                <select value={nth} onChange={(e) => setNth(e.target.value)}>
+                  {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>第{n}</option>)}
+                </select></div>
+            )}
+            {ruleType === 'specific_date' && (
+              <div className="field"><label>特定日</label>
+                <input type="date" value={specificDate} onChange={(e) => setSpecificDate(e.target.value)} /></div>
+            )}
+            <div className="field"><label>有効期間 From年（任意）</label>
+              <input inputMode="numeric" value={validFromYear} onChange={(e) => setValidFromYear(e.target.value)} placeholder="例：2028" /></div>
+            <div className="field"><label>有効期間 To年（任意）</label>
+              <input inputMode="numeric" value={validToYear} onChange={(e) => setValidToYear(e.target.value)} placeholder="例：2028" /></div>
+            <div className="field"><label className="check-row">
+              <input type="checkbox" checked={isActive} onChange={(e) => setIsActive(e.target.checked)} />
+              有効にする</label></div>
+            <button className="btn wide" onClick={async () => {
+              const rule = formRule();
+              const error = validateHolidayRule(rule);
+              if (error) { notify(error); return; }
+              try {
+                if (editingId) await apiSend(`/api/holiday-rules/${editingId}`, 'PUT', rule);
+                else await apiSend('/api/holiday-rules', 'POST', rule);
+              } catch (e) { notify(e instanceof Error ? e.message : '登録できませんでした。'); return; }
+              resetForm();
+              await afterChange(`「${rule.name}」（${describeHolidayRule(rule)}）を${editingId ? '更新' : '登録'}しました。`);
+            }}>{editingId ? '更新する' : '登録する'}</button>
+            {editingId && <button className="btn wide" onClick={resetForm}>編集をやめる</button>}
+          </section>
+
+          <section className="card">
+            <h2>例外（その日だけの変更）</h2>
+            <p className="sub">臨時の休日は「休日に追加」、祝日でも営業する日は「営業日に戻す」で登録します。</p>
+            {loaded && exceptions.length === 0 && <div className="sub">例外はまだありません。</div>}
+            {exceptions.map((ex) => (
+              <div key={ex.id} className="row stack-mobile">
+                <span><b>{ex.date}（{WEEKDAY_NAMES[weekday(ex.date)]}）</b>{' '}
+                  <span className="badge">{ex.exceptionType === 'add_holiday' ? '休日に追加' : '営業日に戻す'}</span><br />
+                  <span className="sub">{ex.name ?? ''}</span></span>
+                <button className="btn ghost" onClick={async () => {
+                  if (!window.confirm(`${ex.date} の例外を削除しますか？`)) return;
+                  try { await apiSend(`/api/holiday-exceptions/${ex.id}`, 'DELETE'); }
+                  catch (e) { notify(e instanceof Error ? e.message : '削除できませんでした。'); return; }
+                  await afterChange(`${ex.date} の例外を削除しました。`);
+                }}>削除</button>
+              </div>
+            ))}
+            <div className="field"><label>日付</label>
+              <input type="date" value={exDate} onChange={(e) => setExDate(e.target.value)} /></div>
+            <div className="field"><label>種別</label>
+              <select value={exType} onChange={(e) => setExType(e.target.value as HolidayException['exceptionType'])}>
+                <option value="add_holiday">休日に追加</option>
+                <option value="make_business_day">営業日に戻す</option>
+              </select></div>
+            <div className="field"><label>名前（任意）</label>
+              <input value={exName} onChange={(e) => setExName(e.target.value)} placeholder="例：臨時休業" /></div>
+            <button className="btn wide" onClick={async () => {
+              const ex: HolidayException = { date: exDate, exceptionType: exType, name: exName.trim() || undefined };
+              const error = validateHolidayException(ex);
+              if (error) { notify(error); return; }
+              try { await apiSend('/api/holiday-exceptions', 'POST', ex); }
+              catch (e) { notify(e instanceof Error ? e.message : '登録できませんでした。'); return; }
+              setExDate(''); setExName('');
+              await afterChange(`${ex.date} を${exType === 'add_holiday' ? '休日に追加' : '営業日に戻す'}例外として登録しました。`);
+            }}>例外を登録する</button>
+          </section>
+        </>
+      )}
+
+      <section className="card">
+        <h2>年別プレビュー</h2>
+        <p className="sub">組み込み＋追加ルール＋例外＋振替休日・国民の休日・銀行休業日を反映した、その年の休日一覧です。</p>
+        <div className="field"><label>年</label>
+          <input inputMode="numeric" value={year} onChange={(e) => {
+            const y = Number(e.target.value);
+            setYear(y);
+            if (Number.isInteger(y) && y >= 1900 && y <= 2200) {
+              void loadPreview(y).catch(() => notify('プレビューを読み込めませんでした。'));
+            }
+          }} /></div>
+        <div className="sub">{year}年：{preview.length}日</div>
+        {preview.map((h) => (
+          <div key={h.date} className="row stack-mobile">
+            <span>{h.date}（{WEEKDAY_NAMES[weekday(h.date)]}）</span>
+            <span><b>{h.name}</b>{h.kind === 'exception' && <span className="badge">例外</span>}</span>
+          </div>
+        ))}
       </section>
     </>
   );

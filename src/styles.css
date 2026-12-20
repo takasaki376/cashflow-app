@@ -77,3 +77,11 @@ th { color: #77817a; font-weight: 600; }
 
 .field label.check-row { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .field input[type="checkbox"] { width: auto; padding: 0; margin: 0; flex: none; }
+
+/* Smartphone "その他" menu above the bottom navigation. */
+.moremenu { display: none; }
+@media (max-width: 760px) {
+  .moremenu { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; position: fixed; left: 8px; right: 8px; bottom: calc(64px + env(safe-area-inset-bottom)); background: #fff; border: 1px solid #e3dccd; border-radius: 14px; padding: 10px; z-index: 11; box-shadow: 0 8px 24px rgba(60, 50, 30, .16); }
+  .moremenu button { border: 0; background: none; font-size: 13px; color: #4a554e; padding: 10px 4px; cursor: pointer; border-radius: 8px; }
+  .moremenu button.on { background: #e8f1ec; color: #315c4d; font-weight: 700; }
+}

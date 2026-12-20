@@ -1,13 +1,13 @@
 * { box-sizing: border-box; }
 body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif; background: #f3efe8; color: #26312c; }
 button, input, select, textarea { font: inherit; }
-.layout { display: grid; grid-template-columns: 210px 1fr; min-height: 100vh; }
-.sidebar { background: #315c4d; color: #eef4f0; padding: 24px 18px; }
+.layout { display: grid; grid-template-columns: 210px 1fr; height: 100dvh; }
+.sidebar { background: #315c4d; color: #eef4f0; padding: 24px 18px; overflow-y: auto; }
 .brand { font-size: 17px; font-weight: 700; margin-bottom: 28px; }
 .sidebar nav { display: grid; gap: 6px; }
 .sidebar button { text-align: left; border: 0; background: transparent; color: #dce8df; padding: 10px 12px; border-radius: 10px; cursor: pointer; }
 .sidebar button.on { background: rgba(255,255,255,.16); color: #fff; }
-.main { padding: 26px; max-width: 1120px; width: 100%; margin: 0 auto; }
+.main { padding: 26px; max-width: 1120px; width: 100%; margin: 0 auto; overflow-y: auto; min-height: 0; }
 .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
 .top h1 { margin: 0; font-size: 22px; }
 .sub { color: #77817a; font-size: 13px; }

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "dev:worker": "bun run build && wrangler dev --var ENVIRONMENT:development",
+    "dev:worker": "bun run build && bun run db:migrate:local && wrangler dev --var ENVIRONMENT:development",
     "build": "tsc -p tsconfig.json --noEmit && vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "test": "vitest run",

@@ -32,7 +32,7 @@ APIをローカルで動かす場合（Cloudflareアカウントは不要です�
 bun run db:migrate:local   # ローカルD1にテーブルを作成（新しいマイグレーションが追加されたら再実行）
 # 任意: 架空のデモデータを入れる
 bunx wrangler d1 execute cashflow-db --local --file=db/seed-demo.sql
-bun run dev:worker         # フロントをビルドしてAPI起動（localhost:8787、ローカル用に認証バイパス）
+bun run dev:worker # 未適用マイグレーションも自動で適用されます         # フロントをビルドしてAPI起動（localhost:8787、ローカル用に認証バイパス）
 bun run dev                # 別ターミナルでフロント（/api を 8787 へプロキシ）
 ```
 

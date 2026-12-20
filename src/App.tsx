@@ -1,0 +1,454 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  addMonths, addMonthsToYm, balanceOn, dailyBalances, expandMovements, findShortage,
+  generateOccurrences, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
+  previewBulkImport, summarizeCycle,
+  type Account, type CardUsageItem, type Transaction,
+} from './shared';
+import { demoAccounts, demoCard, demoNotifications, demoReferenceItems, demoTransactions, demoUsage, type DemoNotification } from './demoData';
+import { apiGet, apiSend } from './api';
+
+type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'reference';
+const yen = (n: number) => `${n < 0 ? '-' : ''}${Math.abs(n).toLocaleString()}円`;
+const signed = (n: number) => `${n > 0 ? '+' : ''}${yen(n)}`;
+const todayIso = () => new Date().toISOString().slice(0, 10);
+const NAV: { id: View; label: string }[] = [
+  { id: 'home', label: 'ホーム' }, { id: 'daily', label: '日別残高' },
+  { id: 'monthly', label: '36か月' }, { id: 'card', label: 'カード消込' },
+  { id: 'transfer', label: '振替入力' }, { id: 'entry', label: '入出金入力' },
+  { id: 'rules', label: '定期ルール' }, { id: 'reference', label: '参考情報' },
+  { id: 'notice', label: '通知' },
+];
+
+export default function App() {
+  const [view, setView] = useState<View>('home');
+  const [demoMode, setDemoMode] = useState(true);
+  const [accounts, setAccounts] = useState<Account[]>(demoAccounts);
+  const [txs, setTxs] = useState<Transaction[]>(demoTransactions);
+  const [usage, setUsage] = useState<CardUsageItem[]>(demoUsage);
+  const [notifications, setNotifications] = useState<DemoNotification[]>(demoNotifications);
+  const [reference, setReference] = useState(demoReferenceItems);
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const [acc, transactions] = await Promise.all([
+          apiGet<Account[]>('/api/accounts'),
+          apiGet<Transaction[]>('/api/transactions'),
+        ]);
+        if (acc.length > 0) {
+          setAccounts(acc); setTxs(transactions); setDemoMode(false);
+        }
+      } catch { /* demo mode */ }
+    })();
+  }, []);
+
+  const unread = notifications.filter((n) => !n.isRead).length;
+  const horizon = addMonths(todayIso(), 36);
+  const shortages = useMemo(
+    () => accounts.map((a) => ({ account: a, shortage: findShortage(a, txs, horizon) })).filter((s) => s.shortage),
+    [accounts, txs, horizon],
+  );
+  const monthly = useMemo(() => monthlySummaries(accounts, txs, todayIso().slice(0, 7), 36), [accounts, txs]);
+  const cardSummary = summarizeCycle(demoCard.plannedYen, usage);
+  const total = accounts.reduce((s, a) => s + balanceOn(a, txs, todayIso()), 0);
+  const upcoming = txs.filter((t) => t.scheduledDate >= todayIso()).sort((a, b) => a.scheduledDate.localeCompare(b.scheduledDate)).slice(0, 8);
+  const accountName = (id?: string) => accounts.find((a) => a.id === id)?.name ?? '';
+
+  async function addTransaction(t: Omit<Transaction, 'id'>) {
+    if (!demoMode) {
+      const created = await apiSend<Transaction>('/api/transactions', 'POST', t);
+      setTxs((prev) => [...prev, created]);
+    } else {
+      setTxs((prev) => [...prev, { ...t, id: `local-${Date.now()}` }]);
+    }
+    setMessage('登録しました。日別・月別・口座別へ自動反映されます。');
+  }
+
+  return (
+    <div className="layout">
+      <aside className="sidebar">
+        <div className="brand">キャッシュフロー</div>
+        <nav>
+          {NAV.map((n) => (
+            <button key={n.id} className={view === n.id ? 'on' : ''} onClick={() => setView(n.id)}>
+              {n.label}{n.id === 'notice' && unread > 0 ? `（${unread}）` : ''}
+            </button>
+          ))}
+        </nav>
+      </aside>
+      <main className="main">
+        {demoMode && <div className="demo-banner">デモモード：APIに接続できないため仮データを表示しています。入力はこの画面内だけに反映されます。</div>}
+        {message && <div className="toast" onClick={() => setMessage('')}>{message}</div>}
+
+        {view === 'home' && (
+          <>
+            <header className="top">
+              <div><h1>ホーム</h1><div className="sub">{todayIso()} 時点の見込み</div></div>
+              <button className="bell" aria-label={`通知 未読${unread}件`} onClick={() => setView('notice')}>
+                <svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8" /><path d="M10 21a2 2 0 0 0 4 0" /></svg>
+                {unread > 0 && <span className="badge-num">{unread}</span>}
+              </button>
+            </header>
+            <section className="grid g4">
+              <div className="card"><div className="label">全口座合計</div><div className="num">{yen(total)}</div><div className="sub">今日時点</div></div>
+              <div className="card"><div className="label">最低残高を下回る見込み</div>
+                <div className="num" style={{ color: shortages.length ? '#b4553f' : '#27785c' }}>{shortages.length ? `${shortages.length}口座` : 'なし'}</div>
+                <div className="sub">36か月先まで</div></div>
+              <div className="card"><div className="label">カード使える残り</div><div className="num">{yen(cardSummary.remainingYen)}</div><div className="sub">利用予定 {yen(cardSummary.plannedYen)}</div></div>
+              <div className="card"><div className="label">修繕積立金（別枠累計）</div><div className="num">{yen(0)}</div><div className="sub">口座残高には含めません</div></div>
+            </section>
+            {shortages.map(({ account, shortage }) => shortage && (
+              <div key={account.id} className="card warn">
+                {shortage.firstBelowDate} に {account.name} が最低残高を下回る見込みです。不足額は約{yen(shortage.shortageYen)}です。
+                <button className="link" onClick={() => setView('transfer')}>振替を入力する</button>
+              </div>
+            ))}
+            <section className="grid g2">
+              <div className="card"><h2>月末残高の推移</h2><BalanceChart values={monthly.map((m) => m.endBalanceYen)} /></div>
+              <div className="card"><h2>口座別残高</h2>
+                {accounts.map((a) => (
+                  <div key={a.id} className="row stack-mobile"><span>{a.name}</span><b className="amt">{yen(balanceOn(a, txs, todayIso()))}</b></div>
+                ))}
+              </div>
+            </section>
+            <section className="card"><h2>次の入出金</h2>
+              {upcoming.map((t) => {
+                const move = expandMovements([t])[0];
+                return (
+                  <div key={t.id} className="row stack-mobile">
+                    <span>{t.scheduledDate}　{t.name}<br /><span className="sub">{accountName(t.accountId ?? t.fromAccountId)}</span></span>
+                    <b className={`amt ${move && move.amountYen > 0 ? 'plus' : 'minus'}`}>{move ? signed(move.amountYen) : yen(t.amountYen)}</b>
+                  </div>
+                );
+              })}
+            </section>
+          </>
+        )}
+
+        {view === 'daily' && <DailyView accounts={accounts} txs={txs} goTransfer={() => setView('transfer')} />}
+        {view === 'monthly' && (
+          <>
+            <header className="top"><div><h1>36か月見込み</h1><div className="sub">月別表示は日別予定の集計です</div></div></header>
+            <section className="card"><h2>月末残高の推移</h2><BalanceChart values={monthly.map((m) => m.endBalanceYen)} /></section>
+            <section className="card table-wrap"><table>
+              <thead><tr><th>月</th><th>収入</th><th>支出</th><th>差し引き</th><th>月末残高</th></tr></thead>
+              <tbody>{monthly.map((m) => (
+                <tr key={m.ym}><td>{m.ym}</td><td className="plus">{yen(m.incomeYen)}</td><td className="minus">{yen(-m.expenseYen)}</td><td>{signed(m.netYen)}</td><td><b>{yen(m.endBalanceYen)}</b></td></tr>
+              ))}</tbody>
+            </table></section>
+            <p className="sub">修繕積立金は別枠累計として表示し、口座残高には含めません。</p>
+          </>
+        )}
+
+        {view === 'card' && (
+          <CardView usage={usage} setUsage={setUsage} demoMode={demoMode} notify={setMessage} />
+        )}
+
+        {view === 'notice' && (
+          <>
+            <header className="top"><div><h1>通知</h1><div className="sub">未読 {unread}件</div></div>
+              <button className="btn ghost" onClick={() => setNotifications((ns) => ns.map((n) => ({ ...n, isRead: true })))}>すべて既読にする</button>
+            </header>
+            {notifications.map((n) => (
+              <article key={n.id} className={`card ${n.isRead ? '' : 'unread'}`}>
+                <div className="row"><b>{n.title}</b><span className="sub">{n.createdAt}</span></div>
+                <p>{n.body}</p>
+                {!n.isRead && <span className="badge warnb">未読</span>}
+              </article>
+            ))}
+          </>
+        )}
+
+        {view === 'transfer' && <TransferForm accounts={accounts} txs={txs} onSubmit={addTransaction} />}
+        {view === 'entry' && <EntryForm accounts={accounts} onSubmit={addTransaction} />}
+        {view === 'rules' && (
+          <RuleForm accounts={accounts} demoMode={demoMode} notify={setMessage}
+            onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])} />
+        )}
+        {view === 'reference' && (
+          <>
+            <header className="top"><div><h1>参考情報</h1><div className="sub">残高計算には入りません。必要なものだけ概算予定へ変換できます。</div></div></header>
+            {reference.map((r) => (
+              <div key={r.id} className="card">
+                <div className="row stack-mobile"><span><b>{r.title}</b><br /><span className="sub">{r.expectedDate ?? '時期未定'}</span></span>
+                  <b className="amt">{r.amountYen ? yen(r.amountYen) : '—'}</b></div>
+                {r.converted
+                  ? <span className="badge">変換済み</span>
+                  : <button className="btn" onClick={async () => {
+                      await addTransaction({
+                        kind: 'expense', accountId: accounts[0].id, name: r.title,
+                        scheduledDate: r.expectedDate ?? todayIso(), amountYen: r.amountYen ?? 0, status: 'estimate',
+                      });
+                      setReference((prev) => prev.map((x) => x.id === r.id ? { ...x, converted: true } : x));
+                    }}>概算予定へ変換</button>}
+              </div>
+            ))}
+          </>
+        )}
+      </main>
+      <nav className="bottomnav">
+        {NAV.slice(0, 4).map((n) => (
+          <button key={n.id} className={view === n.id ? 'on' : ''} onClick={() => setView(n.id)}>{n.label}</button>
+        ))}
+        <button className={view === 'notice' ? 'on' : ''} onClick={() => setView('notice')}>通知{unread > 0 ? `(${unread})` : ''}</button>
+      </nav>
+    </div>
+  );
+}
+
+function BalanceChart({ values }: { values: number[] }) {
+  if (values.length === 0) return null;
+  const min = Math.min(...values); const max = Math.max(...values);
+  const span = Math.max(1, max - min);
+  const points = values.map((v, i) => `${(i / (values.length - 1)) * 620 + 10},${160 - ((v - min) / span) * 130}`).join(' ');
+  return (
+    <svg viewBox="0 0 640 190" className="chart" role="img" aria-label="残高推移グラフ">
+      <polyline points={points} fill="none" stroke="#315c4d" strokeWidth="3" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function DailyView({ accounts, txs, goTransfer }: { accounts: Account[]; txs: Transaction[]; goTransfer: () => void }) {
+  const [accountId, setAccountId] = useState(accounts[0]?.id);
+  const [ym, setYm] = useState(todayIso().slice(0, 7));
+  const account = accounts.find((a) => a.id === accountId) ?? accounts[0];
+  const rows = useMemo(() => {
+    if (!account) return [];
+    const daily = dailyBalances(account, txs, monthEnd(ym)).filter((d) => d.date.startsWith(ym));
+    const names = new Map<string, string[]>();
+    for (const t of txs) {
+      for (const m of expandMovements([t])) {
+        if (m.accountId === account.id) {
+          const list = names.get(m.date) ?? [];
+          list.push(`${t.name} ${signed(m.amountYen)}`);
+          names.set(m.date, list);
+        }
+      }
+    }
+    return daily.map((d) => ({ ...d, label: names.get(d.date)?.join(' / ') ?? '—' }));
+  }, [account, txs, ym]);
+  if (!account) return null;
+  return (
+    <>
+      <header className="top"><div><h1>日別残高</h1><div className="sub">{account.name}</div></div>
+        <select aria-label="口座" value={account.id} onChange={(e) => setAccountId(e.target.value)}>
+          {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+        </select>
+      </header>
+      <div className="monthbar">
+        <button className="btn ghost" onClick={() => setYm(addMonthsToYm(ym, -1))}>‹ 前月</button>
+        <input aria-label="年月" type="month" value={ym} onChange={(e) => e.target.value && setYm(e.target.value)} />
+        <button className="btn ghost" onClick={() => setYm(addMonthsToYm(ym, 1))}>翌月 ›</button>
+        <button className="btn" onClick={goTransfer}>振替を入力</button>
+      </div>
+      <section className="card daily-table table-wrap"><table>
+        <thead><tr><th>日付</th><th>入出金</th><th>残高</th></tr></thead>
+        <tbody>{rows.map((r) => (
+          <tr key={r.date}><td>{r.date}</td><td>{r.label}</td><td><b>{yen(r.balanceYen)}</b></td></tr>
+        ))}</tbody>
+      </table></section>
+      <section className="card daily-list">
+        {rows.map((r) => (
+          <div key={r.date} className="daily-row">
+            <div className="row"><b>{r.date}</b><span className="sub">残高</span></div>
+            <div className="row"><span className="daily-label">{r.label}</span><b className="amt">{yen(r.balanceYen)}</b></div>
+          </div>
+        ))}
+      </section>
+      <p className="sub">休日に当たる予定は、項目ごとの設定で前営業日・翌営業日へずらして表示します。</p>
+    </>
+  );
+}
+
+function CardView({ usage, setUsage, demoMode, notify }: {
+  usage: CardUsageItem[]; setUsage: (u: CardUsageItem[]) => void; demoMode: boolean; notify: (m: string) => void;
+}) {
+  const summary = summarizeCycle(demoCard.plannedYen, usage);
+  const [paste, setPaste] = useState('');
+  const incoming = useMemo(() => parseUsageText(paste, 'demo-cycle'), [paste]);
+  const preview = useMemo(() => previewBulkImport(demoCard.id, incoming, usage), [incoming, usage]);
+  const [merchant, setMerchant] = useState('');
+  const [amount, setAmount] = useState('');
+  const [usedDate, setUsedDate] = useState(todayIso());
+  return (
+    <>
+      <header className="top"><div><h1>カード消込</h1><div className="sub">{demoCard.name}・{demoCard.paymentDate} 支払い分</div></div><span className="badge">見込み</span></header>
+      <section className="grid g4">
+        <div className="card"><div className="label">利用予定金額</div><div className="num">{yen(summary.plannedYen)}</div></div>
+        <div className="card"><div className="label">記録済み利用</div><div className="num">{yen(summary.recordedYen)}</div></div>
+        <div className="card"><div className="label">使える残り</div><div className="num" style={{ color: summary.remainingYen < 0 ? '#b4553f' : '#27785c' }}>{yen(summary.remainingYen)}</div></div>
+        <div className="card"><div className="label">支払い見込み</div><div className="num">{yen(summary.paymentForecastYen)}</div></div>
+      </section>
+      <section className="card"><h2>消込状況</h2>
+        <div className="bar"><i style={{ width: `${Math.min(100, summary.usagePercent)}%` }} /></div>
+        <div className="sub">{yen(summary.recordedYen)} / {yen(summary.plannedYen)}（{summary.usagePercent}%）</div>
+      </section>
+      <section className="grid g2">
+        <div className="card"><h2>利用明細（全件）</h2>
+          {usage.map((u, i) => (
+            <div key={u.id ?? i} className="row stack-mobile"><span>{u.usedDate}　{u.merchant}</span><b className="amt">{yen(u.amountYen)}</b></div>
+          ))}
+          <h3>明細を1件追加</h3>
+          <div className="field"><label>利用日</label><input type="date" value={usedDate} onChange={(e) => setUsedDate(e.target.value)} /></div>
+          <div className="field"><label>店名・内容</label><input value={merchant} onChange={(e) => setMerchant(e.target.value)} placeholder="例：スーパー" /></div>
+          <div className="field"><label>金額（返品・取消はマイナス）</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="例：8420" /></div>
+          <button className="btn" onClick={() => {
+            if (!merchant || !amount) return;
+            setUsage([...usage, { cycleId: 'demo-cycle', usedDate, merchant, amountYen: Number(amount), source: 'manual' }]);
+            setMerchant(''); setAmount(''); notify('明細を記録しました。使える残り額が更新されます。');
+          }}>記録する</button>
+        </div>
+        <div className="card"><h2>一括入力</h2>
+          <p className="sub">1行に「日付・店名・金額」をタブまたはカンマ区切りで貼り付けてください。Museのブラウザ入力でもこの画面を使います。</p>
+          <textarea rows={7} value={paste} onChange={(e) => setPaste(e.target.value)}
+            placeholder={'2026-12-21\tスーパー\t3,240\n2026-12-22\t書店\t1,980'} />
+          <div className="row"><span>取り込み候補</span><b>{incoming.length}件</b></div>
+          <div className="row"><span>合計</span><b>{yen(preview.totalYen)}</b></div>
+          <div className="row"><span>重複候補</span>{preview.duplicates.length
+            ? <span className="badge warnb">{preview.duplicates.length}件 要確認</span> : <b>なし</b>}</div>
+          <button className="btn" disabled={preview.accepted.length === 0} onClick={async () => {
+            if (!demoMode) {
+              await apiSend('/api/card-usage/bulk-import', 'POST', { cardId: demoCard.id, cycleId: 'demo-cycle', items: incoming });
+            }
+            setUsage([...usage, ...preview.accepted]);
+            setPaste('');
+            notify(`${preview.accepted.length}件を取り込みました。重複候補${preview.duplicates.length}件は除外しました。`);
+          }}>確認して取り込む</button>
+        </div>
+      </section>
+    </>
+  );
+}
+
+function TransferForm({ accounts, txs, onSubmit }: { accounts: Account[]; txs: Transaction[]; onSubmit: (t: Omit<Transaction, 'id'>) => Promise<void> }) {
+  const [from, setFrom] = useState(accounts[0]?.id);
+  const [to, setTo] = useState(accounts[1]?.id ?? accounts[0]?.id);
+  const [amount, setAmount] = useState('50000');
+  const [date, setDate] = useState(todayIso());
+  const [note, setNote] = useState('');
+  const fromAccount = accounts.find((a) => a.id === from);
+  const toAccount = accounts.find((a) => a.id === to);
+  const amt = Number(amount) || 0;
+  return (
+    <>
+      <header className="top"><div><h1>振替入力</h1><div className="sub">口座間の資金移動を1件で登録し、両口座へ反映します</div></div></header>
+      <section className="grid g2">
+        <div className="card">
+          <div className="field"><label>振替元口座</label>
+            <select value={from} onChange={(e) => setFrom(e.target.value)}>
+              {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}（残高 {yen(balanceOn(a, txs, todayIso()))}）</option>)}
+            </select></div>
+          <div className="field"><label>振替先口座</label>
+            <select value={to} onChange={(e) => setTo(e.target.value)}>
+              {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}（残高 {yen(balanceOn(a, txs, todayIso()))}）</option>)}
+            </select></div>
+          <div className="field"><label>金額</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
+          <div className="field"><label>振替日</label><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
+          <div className="field"><label>メモ</label><input value={note} onChange={(e) => setNote(e.target.value)} placeholder="例：引き落とし前の補充" /></div>
+          <button className="btn wide" disabled={!from || !to || from === to || amt <= 0}
+            onClick={() => onSubmit({ kind: 'transfer', fromAccountId: from, toAccountId: to, amountYen: amt, scheduledDate: date, name: '振替', note, status: 'forecast' })}>
+            振替予定を登録する</button>
+          {from === to && <p className="sub">振替元と振替先は別の口座を選んでください。</p>}
+        </div>
+        <div className="card"><h2>登録後の残高見込み</h2>
+          {fromAccount && <div className="row stack-mobile"><span>{fromAccount.name}</span><b className="amt">{yen(balanceOn(fromAccount, txs, date))} → {yen(balanceOn(fromAccount, txs, date) - amt)}</b></div>}
+          {toAccount && <div className="row stack-mobile"><span>{toAccount.name}</span><b className="amt">{yen(balanceOn(toAccount, txs, date))} → {yen(balanceOn(toAccount, txs, date) + amt)}</b></div>}
+          <div className="row"><span>全口座合計</span><b>変わりません</b></div>
+          <p className="sub">実際の銀行振込は行いません。日別残高・月別見込みへ自動反映されます。</p>
+        </div>
+      </section>
+    </>
+  );
+}
+
+function EntryForm({ accounts, onSubmit }: { accounts: Account[]; onSubmit: (t: Omit<Transaction, 'id'>) => Promise<void> }) {
+  const [kind, setKind] = useState<'income' | 'expense'>('expense');
+  const [accountId, setAccountId] = useState(accounts[0]?.id);
+  const [name, setName] = useState('');
+  const [amount, setAmount] = useState('');
+  const [date, setDate] = useState(todayIso());
+  const [status, setStatus] = useState<Transaction['status']>('forecast');
+  return (
+    <>
+      <header className="top"><div><h1>入出金入力</h1><div className="sub">単発の収入・支出予定を登録します</div></div></header>
+      <section className="card narrow">
+        <div className="field"><label>種別</label>
+          <select value={kind} onChange={(e) => setKind(e.target.value as 'income' | 'expense')}>
+            <option value="expense">支出</option><option value="income">収入</option>
+          </select></div>
+        <div className="field"><label>口座</label>
+          <select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select></div>
+        <div className="field"><label>名前</label><input value={name} onChange={(e) => setName(e.target.value)} placeholder="例：固定資産税" /></div>
+        <div className="field"><label>金額</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="例：45000" /></div>
+        <div className="field"><label>予定日</label><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
+        <div className="field"><label>状態</label>
+          <select value={status} onChange={(e) => setStatus(e.target.value as Transaction['status'])}>
+            <option value="estimate">概算</option><option value="forecast">見込み</option>
+            <option value="confirmed">確定</option><option value="actual">実績</option>
+          </select></div>
+        <button className="btn wide" disabled={!name || !amount || !accountId}
+          onClick={() => onSubmit({ kind, accountId, name, amountYen: Number(amount), scheduledDate: date, status })}>
+          登録する</button>
+      </section>
+    </>
+  );
+}
+
+function RuleForm({ accounts, demoMode, notify, onGenerated }: {
+  accounts: Account[]; demoMode: boolean; notify: (m: string) => void; onGenerated: (rows: Transaction[]) => void;
+}) {
+  const [name, setName] = useState('');
+  const [kind, setKind] = useState<'income' | 'expense'>('expense');
+  const [accountId, setAccountId] = useState(accounts[0]?.id);
+  const [amount, setAmount] = useState('');
+  const [day, setDay] = useState('27');
+  const [adjustment, setAdjustment] = useState<'none' | 'previous' | 'next'>('next');
+  const [startDate, setStartDate] = useState(todayIso());
+  const [maxOccurrences, setMaxOccurrences] = useState('');
+  return (
+    <>
+      <header className="top"><div><h1>定期ルール</h1><div className="sub">登録すると36か月分の予定を実体化します。個別回だけ後から上書きできます。</div></div></header>
+      <section className="card narrow">
+        <div className="field"><label>名前</label><input value={name} onChange={(e) => setName(e.target.value)} placeholder="例：住宅ローン" /></div>
+        <div className="field"><label>種別</label>
+          <select value={kind} onChange={(e) => setKind(e.target.value as 'income' | 'expense')}>
+            <option value="expense">支出</option><option value="income">収入</option>
+          </select></div>
+        <div className="field"><label>口座</label>
+          <select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select></div>
+        <div className="field"><label>金額</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
+        <div className="field"><label>毎月の発生日</label><input inputMode="numeric" value={day} onChange={(e) => setDay(e.target.value)} /></div>
+        <div className="field"><label>休日ずれ</label>
+          <select value={adjustment} onChange={(e) => setAdjustment(e.target.value as typeof adjustment)}>
+            <option value="previous">前営業日</option><option value="next">翌営業日</option><option value="none">ずらさない</option>
+          </select></div>
+        <div className="field"><label>開始日</label><input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} /></div>
+        <div className="field"><label>全回数（分割支払いのみ、任意）</label><input inputMode="numeric" value={maxOccurrences} onChange={(e) => setMaxOccurrences(e.target.value)} /></div>
+        <button className="btn wide" disabled={!name || !amount || !accountId} onClick={async () => {
+          const rule = {
+            id: `local-rule-${Date.now()}`, name, kind, accountId, intervalMonths: 1,
+            dayOfMonth: Number(day), startDate, businessDayAdjustment: adjustment,
+            defaultStatus: 'forecast' as const, isActive: true,
+            maxOccurrences: maxOccurrences ? Number(maxOccurrences) : undefined,
+            amounts: [{ effectiveFrom: startDate, amountYen: Number(amount) }],
+          };
+          if (!demoMode) {
+            const created = await apiSend<{ id: string }>('/api/recurrence-rules', 'POST', rule);
+            const result = await apiSend<{ created: number }>(`/api/recurrence-rules/${created.id}/generate`, 'POST', { horizonMonths: 36 });
+            notify(`定期ルールを登録し、${result.created}件の予定を生成しました。`);
+          } else {
+            const occ = generateOccurrences(rule, addMonths(todayIso(), 36));
+            onGenerated(occ.map((o, i) => occurrenceToTransaction(rule, o, `local-${Date.now()}-${i}`)));
+            notify(`定期ルールを登録し、${occ.length}件の予定を生成しました（デモ）。`);
+          }
+        }}>登録して36か月分を生成</button>
+      </section>
+    </>
+  );
+}

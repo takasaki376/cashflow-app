@@ -1,0 +1,37 @@
+name = "cashflow-app"
+main = "worker/index.ts"
+compatibility_date = "2024-11-01"
+
+# Serve the built SPA (run `npm run build` first). API routes under /api/*
+# are handled by the Worker; everything else falls back to the SPA.
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+[vars]
+# IMPORTANT: keep "production" for any deployed environment. The API
+# requires a Cloudflare Access identity header when ENVIRONMENT=production.
+ENVIRONMENT = "production"
+ALLOWED_EMAIL = "you@example.com"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cashflow-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Daily job: top up materialized recurrence rows to 36 months ahead and
+# check for balances projected to fall below each account's minimum.
+[triggers]
+crons = ["0 22 * * *"]
+
+# Optional private backup bucket (JSON exports). Never make it public.
+# [[r2_buckets]]
+# binding = "BACKUP"
+# bucket_name = "cashflow-backup"
+
+# Custom domain example (configure after adding the domain to Cloudflare):
+# [[routes]]
+# pattern = "cashflow.example.com"
+# custom_domain = true

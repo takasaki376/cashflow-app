@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries } from './balance';
 import { BusinessCalendar, equinoxDay, holidaySetForYear } from './holidays';
-import { generateOccurrences, isSameRecurrenceRule, planRegeneration, previewAmountRevision, reviseTransactionAmounts } from './recurrence';
+import { generateOccurrences, isSameRecurrenceRule, planRegeneration, previewAmountRevision, previewTermination, reviseTransactionAmounts, terminateTransactions } from './recurrence';
 import { parseUsageText, previewBulkImport, summarizeCycle } from './card';
 import type { Account, RecurrenceRule, Transaction } from './types';
 
@@ -233,5 +233,74 @@ describe('duplicate recurrence rule detection', () => {
   it('different amount or start date is not the same', () => {
     expect(isSameRecurrenceRule(rule, { ...rule, amounts: [{ effectiveFrom: '2026-12-01', amountYen: 310000 }] })).toBe(false);
     expect(isSameRecurrenceRule(rule, { ...rule, startDate: '2027-01-01' })).toBe(false);
+  });
+});
+
+describe('termination (bulk delete of future rows)', () => {
+  const rule: RecurrenceRule = {
+    id: 'mortgage', name: '住宅ローン', kind: 'expense', accountId: 'a', intervalMonths: 1, dayOfMonth: 27,
+    startDate: '2026-12-27', businessDayAdjustment: 'next', defaultStatus: 'forecast', isActive: true,
+    amounts: [{ effectiveFrom: '2026-12-01', amountYen: 120_000 }],
+  };
+  const row = (nominalDate: string, partial: Partial<Transaction> = {}): Transaction => tx({
+    id: `row-${nominalDate}`, kind: 'expense', accountId: 'a', name: '住宅ローン',
+    nominalDate, scheduledDate: nominalDate, amountYen: 120_000, recurrenceRuleId: 'mortgage', ...partial,
+  });
+  const rows = [
+    row('2026-12-27'),                                   // past (before today and before fromDate)
+    row('2027-05-27'),                                   // future, before fromDate
+    row('2027-06-27'),                                   // first deleted row
+    row('2027-07-27', { isOverridden: true }),           // protected: override
+    row('2027-08-27', { status: 'actual' }),             // protected: actual
+    row('2027-09-27', { status: 'confirmed' }),          // protected: confirmed
+    row('2027-10-27', { amountYen: 130_000 }),           // deleted, different amount
+    row('2027-11-27'),                                   // last deleted row
+    tx({ id: 'other', nominalDate: '2027-12-27', scheduledDate: '2027-12-27', recurrenceRuleId: 'other-rule' }),
+  ];
+
+  it('previews only rows on/after fromDate and protects past/actual/confirmed/overridden', () => {
+    const preview = previewTermination('mortgage', rows, '2027-06-01', '2027-01-01');
+    expect(preview.targets.map((t) => t.nominalDate)).toEqual(['2027-06-27', '2027-10-27', '2027-11-27']);
+    expect(preview.deleteCount).toBe(3);
+    expect(preview.totalAmountYen).toBe(370_000);
+    expect(preview.firstNominalDate).toBe('2027-06-27');
+    expect(preview.lastNominalDate).toBe('2027-11-27');
+    expect(preview.endDate).toBe('2027-05-31');
+    expect(preview.protectedCount).toBe(3);
+    expect(preview.protectedBreakdown).toEqual({ past: 0, actual: 1, confirmed: 1, overridden: 1 });
+  });
+
+  it('counts past rows as protected when fromDate is in the past', () => {
+    const preview = previewTermination('mortgage', rows, '2026-12-01', '2027-01-01');
+    expect(preview.protectedBreakdown.past).toBe(1);
+    expect(preview.targets.map((t) => t.nominalDate)).toContain('2027-05-27');
+    expect(preview.targets.map((t) => t.nominalDate)).not.toContain('2026-12-27');
+  });
+
+  it('terminateTransactions removes only unprotected rows on/after fromDate', () => {
+    const result = terminateTransactions(rows, 'mortgage', '2027-06-01', '2027-01-01');
+    const remaining = result.transactions.map((t) => t.nominalDate);
+    expect(remaining).toEqual([
+      '2026-12-27', '2027-05-27', '2027-07-27', '2027-08-27', '2027-09-27', '2027-12-27',
+    ]);
+    expect(result.deletedCount).toBe(3);
+    expect(result.totalAmountYen).toBe(370_000);
+    expect(result.protectedCount).toBe(3);
+  });
+
+  it('generates nothing on/after fromDate once endDate is the day before it', () => {
+    const terminated: RecurrenceRule = { ...rule, endDate: '2027-05-31' };
+    const occ = generateOccurrences(terminated, '2029-12-31');
+    expect(occ.map((o) => o.nominalDate)).toEqual([
+      '2026-12-27', '2027-01-27', '2027-02-27', '2027-03-27', '2027-04-27', '2027-05-27',
+    ]);
+    // Regeneration after termination recreates only the pre-termination rows,
+    // so deleted future rows cannot come back via cron top-up or regeneration.
+    const plan = planRegeneration(
+      terminateTransactions(rows, 'mortgage', '2027-06-01', '2027-01-01').transactions
+        .filter((t) => t.recurrenceRuleId === 'mortgage'),
+      '2027-01-01',
+    );
+    expect(plan.recreate.map((t) => t.nominalDate)).toEqual(['2027-05-27']);
   });
 });

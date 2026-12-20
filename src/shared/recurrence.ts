@@ -1,5 +1,5 @@
 import type { ISODate, RecurrenceRule, Transaction } from './types';
-import { addMonths, lastDayOfMonth } from './dates';
+import { addDays, addMonths, lastDayOfMonth } from './dates';
 import { BusinessCalendar } from './holidays';
 
 export function amountForDate(rule: RecurrenceRule, nominalDate: ISODate): number {
@@ -202,4 +202,87 @@ export function isSameRecurrenceRule(a: RecurrenceRule, b: RecurrenceRule): bool
       .map((x) => [x.effectiveFrom, x.amountYen]),
   });
   return norm(a) === norm(b);
+}
+
+export interface TerminationTarget {
+  transactionId: string;
+  nominalDate: ISODate;
+  scheduledDate: ISODate;
+  amountYen: number;
+}
+
+export interface TerminationPreview {
+  fromDate: ISODate;
+  /** Rule end_date to set on termination: the day before fromDate. */
+  endDate: ISODate;
+  targets: TerminationTarget[];
+  deleteCount: number;
+  totalAmountYen: number;
+  protectedCount: number;
+  protectedBreakdown: Record<ProtectionReason, number>;
+  firstNominalDate: ISODate | null;
+  lastNominalDate: ISODate | null;
+}
+
+/**
+ * Preview terminating a recurrence rule (e.g. mortgage paid off in full):
+ * materialized rows whose nominal date is on/after fromDate are deleted,
+ * except protected rows (past / actual / confirmed / individually
+ * overridden), which always remain. Rows before fromDate are untouched
+ * and not counted.
+ */
+export function previewTermination(
+  ruleId: string,
+  existing: Transaction[],
+  fromDate: ISODate,
+  today: ISODate,
+): TerminationPreview {
+  const targets: TerminationTarget[] = [];
+  const protectedBreakdown: Record<ProtectionReason, number> = { past: 0, actual: 0, confirmed: 0, overridden: 0 };
+  const rows = existing
+    .filter((t) => t.recurrenceRuleId === ruleId && !t.deletedAt)
+    .sort((a, b) => (a.nominalDate ?? a.scheduledDate).localeCompare(b.nominalDate ?? b.scheduledDate));
+  for (const t of rows) {
+    const nominalDate = t.nominalDate ?? t.scheduledDate;
+    if (nominalDate < fromDate) continue;
+    const reason = protectionReason(t, today);
+    if (reason) { protectedBreakdown[reason]++; continue; }
+    targets.push({
+      transactionId: t.id, nominalDate, scheduledDate: t.scheduledDate, amountYen: t.amountYen,
+    });
+  }
+  const protectedCount = Object.values(protectedBreakdown).reduce((s, n) => s + n, 0);
+  return {
+    fromDate,
+    endDate: addDays(fromDate, -1),
+    targets,
+    deleteCount: targets.length,
+    totalAmountYen: targets.reduce((s, t) => s + t.amountYen, 0),
+    protectedCount,
+    protectedBreakdown,
+    firstNominalDate: targets[0]?.nominalDate ?? null,
+    lastNominalDate: targets[targets.length - 1]?.nominalDate ?? null,
+  };
+}
+
+/**
+ * Apply a termination directly to materialized rows (demo mode, where there
+ * is no rule record to set end_date on): unprotected rows of the rule
+ * on/after fromDate are removed, everything else is kept.
+ */
+export function terminateTransactions(
+  transactions: Transaction[],
+  ruleId: string,
+  fromDate: ISODate,
+  today: ISODate,
+): { transactions: Transaction[]; deletedCount: number; totalAmountYen: number; protectedCount: number; protectedBreakdown: Record<ProtectionReason, number> } {
+  const preview = previewTermination(ruleId, transactions, fromDate, today);
+  const targetIds = new Set(preview.targets.map((t) => t.transactionId));
+  return {
+    transactions: transactions.filter((t) => !targetIds.has(t.id)),
+    deletedCount: preview.deleteCount,
+    totalAmountYen: preview.totalAmountYen,
+    protectedCount: preview.protectedCount,
+    protectedBreakdown: preview.protectedBreakdown,
+  };
 }

@@ -2,8 +2,10 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   addMonths, addMonthsToYm, balanceOn, dailyBalances, expandMovements, findShortage,
   generateOccurrences, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
-  previewAmountRevision, previewBulkImport, reviseTransactionAmounts, summarizeCycle,
-  type Account, type AmountRevisionPreview, type CardUsageItem, type RecurrenceRule, type Transaction,
+  previewAmountRevision, previewBulkImport, previewTermination, reviseTransactionAmounts,
+  summarizeCycle, terminateTransactions,
+  type Account, type AmountRevisionPreview, type CardUsageItem, type RecurrenceRule,
+  type TerminationPreview, type Transaction,
 } from './shared';
 import { demoAccounts, demoCard, demoNotifications, demoReferenceItems, demoTransactions, demoUsage, type DemoNotification } from './demoData';
 import { apiGet, apiSend } from './api';
@@ -169,6 +171,9 @@ export default function App() {
               onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])}
               onReload={async () => setTxs(await apiGet<Transaction[]>('/api/transactions'))} />
             <AmountRevision txs={txs} demoMode={demoMode} notify={setMessage}
+              onReplaceTxs={setTxs}
+              onReload={async () => setTxs(await apiGet<Transaction[]>('/api/transactions'))} />
+            <RuleTermination txs={txs} demoMode={demoMode} notify={setMessage}
               onReplaceTxs={setTxs}
               onReload={async () => setTxs(await apiGet<Transaction[]>('/api/transactions'))} />
           </>
@@ -469,10 +474,8 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
 
 const PROTECTION_LABELS = { past: '過去', actual: '実績', confirmed: '確定', overridden: '個別上書き' } as const;
 
-function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
-  txs: Transaction[]; demoMode: boolean; notify: (m: string) => void;
-  onReplaceTxs: (rows: Transaction[]) => void; onReload: () => Promise<void>;
-}) {
+/** Rule choices for the revision / termination forms (API list, or derived from demo rows). */
+function useRecurrenceRuleOptions(txs: Transaction[], demoMode: boolean) {
   const demoRules = useMemo(() => {
     const map = new Map<string, string>();
     for (const t of txs) if (t.recurrenceRuleId) map.set(t.recurrenceRuleId, t.name);
@@ -486,7 +489,14 @@ function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
     } catch { /* keep current list */ }
   };
   useEffect(() => { if (!demoMode) void loadRules(); }, [demoMode]);
-  const rules = demoMode ? demoRules : apiRules;
+  return { rules: demoMode ? demoRules : apiRules, loadRules };
+}
+
+function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
+  txs: Transaction[]; demoMode: boolean; notify: (m: string) => void;
+  onReplaceTxs: (rows: Transaction[]) => void; onReload: () => Promise<void>;
+}) {
+  const { rules, loadRules } = useRecurrenceRuleOptions(txs, demoMode);
   const [ruleId, setRuleId] = useState('');
   const selectedRuleId = rules.some((r) => r.id === ruleId) ? ruleId : (rules[0]?.id ?? '');
   const [effectiveFrom, setEffectiveFrom] = useState(addMonths(todayIso(), 6));
@@ -556,6 +566,80 @@ function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
             }
             setPreview(null);
           }}>この内容で適用する</button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function RuleTermination({ txs, demoMode, notify, onReplaceTxs, onReload }: {
+  txs: Transaction[]; demoMode: boolean; notify: (m: string) => void;
+  onReplaceTxs: (rows: Transaction[]) => void; onReload: () => Promise<void>;
+}) {
+  const { rules, loadRules } = useRecurrenceRuleOptions(txs, demoMode);
+  const [ruleId, setRuleId] = useState('');
+  const selectedRuleId = rules.some((r) => r.id === ruleId) ? ruleId : (rules[0]?.id ?? '');
+  const [fromDate, setFromDate] = useState(todayIso());
+  const [preview, setPreview] = useState<TerminationPreview | null>(null);
+  const valid = Boolean(selectedRuleId) && /^\d{4}-\d{2}-\d{2}$/.test(fromDate);
+
+  return (
+    <section className="card narrow">
+      <h2>未来分を一括削除（終了）</h2>
+      <p className="sub">
+        住宅ローンを一括返済した場合など、削除開始日以降に生成済みの予定を一括削除してルールを終了します。
+        過去分・実績・確定・個別上書きした回は削除されません。
+        一括返済そのものの支出は、ここでは登録されないため「入出金入力」で別途登録してください。
+      </p>
+      <div className="field"><label>対象ルール</label>
+        <select value={selectedRuleId} onChange={(e) => { setRuleId(e.target.value); setPreview(null); }}>
+          {rules.length === 0 && <option value="">（ルールがありません）</option>}
+          {rules.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+        </select></div>
+      {!demoMode && <button className="btn ghost" onClick={() => void loadRules()}>ルール一覧を再読み込み</button>}
+      <div className="field"><label>削除開始日（この日以降の名目日が対象）</label>
+        <input type="date" value={fromDate} onChange={(e) => { setFromDate(e.target.value); setPreview(null); }} /></div>
+      <button className="btn ghost" disabled={!valid} onClick={async () => {
+        if (demoMode) { setPreview(previewTermination(selectedRuleId, txs, fromDate, todayIso())); return; }
+        setPreview(await apiSend<TerminationPreview>(
+          `/api/recurrence-rules/${selectedRuleId}/terminate/preview`, 'POST', { fromDate }));
+      }}>プレビュー</button>
+      {preview && (
+        <div>
+          <div className="row"><span>削除される予定</span><b>{preview.deleteCount}件</b></div>
+          <div className="row"><span>削除される合計金額</span><b>{yen(preview.totalAmountYen)}</b></div>
+          {preview.firstNominalDate && (
+            <div className="row"><span>対象期間（名目日）</span>
+              <b>{preview.firstNominalDate} 〜 {preview.lastNominalDate}</b></div>
+          )}
+          <div className="row"><span>保護されて残る予定</span><b>{preview.protectedCount}件</b></div>
+          <p className="sub">
+            内訳：{Object.entries(preview.protectedBreakdown)
+              .map(([k, n]) => `${PROTECTION_LABELS[k as keyof typeof PROTECTION_LABELS]} ${n}件`).join(' / ')}
+          </p>
+          {preview.targets.slice(0, 5).map((t) => (
+            <div key={t.transactionId} className="row stack-mobile">
+              <span>{t.nominalDate}</span>
+              <b className="amt">{yen(t.amountYen)}</b>
+            </div>
+          ))}
+          {preview.targets.length > 5 && <p className="sub">ほか {preview.targets.length - 5}件</p>}
+          <p className="sub">
+            適用するとルールの終了日が {preview.endDate} になり、36か月補充や再生成でも削除分は復活しません。
+          </p>
+          <button className="btn wide" onClick={async () => {
+            if (demoMode) {
+              const result = terminateTransactions(txs, selectedRuleId, fromDate, todayIso());
+              onReplaceTxs(result.transactions);
+              notify(`未来分を一括削除しました（デモ）：${result.deletedCount}件（合計${yen(result.totalAmountYen)}）を削除、${result.protectedCount}件は保護されました。`);
+            } else {
+              const result = await apiSend<TerminationPreview & { deletedCount: number }>(
+                `/api/recurrence-rules/${selectedRuleId}/terminate`, 'POST', { fromDate });
+              await onReload();
+              notify(`未来分を一括削除しました：${result.deletedCount}件（合計${yen(result.totalAmountYen)}）を削除、${result.protectedCount}件は保護されました。ルールの終了日は ${result.endDate} です。`);
+            }
+            setPreview(null);
+          }}>この内容で一括削除する</button>
         </div>
       )}
     </section>

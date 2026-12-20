@@ -1,9 +1,9 @@
 import { Hono } from 'hono';
 import { all, first, newId, run, type Env } from './db';
 import {
-  BusinessCalendar, addMonths, balanceOn, findShortage, generateOccurrences,
+  BusinessCalendar, addDays, addMonths, balanceOn, findShortage, generateOccurrences,
   holidaySetForYear, isSameRecurrenceRule, monthlySummaries, occurrenceToTransaction, planRegeneration,
-  previewAmountRevision, previewBulkImport, summarizeCycle, usageDedupeKey,
+  previewAmountRevision, previewBulkImport, previewTermination, summarizeCycle, usageDedupeKey,
   type Account, type CardUsageItem, type RecurrenceRule, type Transaction,
 } from '../src/shared';
 
@@ -261,6 +261,47 @@ app.post('/api/recurrence-rules/:id/amounts', async (c) => {
     newId(), rule.id, parsed.effectiveFrom, parsed.amountYen);
   const generated = await generateForRule(c.env, rule.id, 36, parsed.effectiveFrom);
   return c.json({ ...preview, created: generated.created });
+});
+
+// Termination: delete already-materialized future rows from a date (e.g.
+// mortgage paid off in full). Past / actual / confirmed / individually
+// overridden rows are never deleted. The rule itself is kept as history
+// (is_active unchanged); end_date is set to the day before fromDate so
+// generateOccurrences stops there and neither the daily cron top-up nor a
+// later regeneration can resurrect the deleted rows.
+function parseTermination(b: { fromDate?: unknown }): { fromDate: string } | null {
+  const fromDate = typeof b.fromDate === 'string' ? b.fromDate : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) return null;
+  // Reject impossible dates such as 2027-02-30 (addDays round-trips them).
+  if (addDays(fromDate, 0) !== fromDate) return null;
+  return { fromDate };
+}
+app.post('/api/recurrence-rules/:id/terminate/preview', async (c) => {
+  const parsed = parseTermination(await c.req.json().catch(() => ({})));
+  if (!parsed) return c.json({ error: 'fromDate (YYYY-MM-DD) is required' }, 400);
+  const rule = await loadRule(c.env, c.req.param('id'));
+  if (!rule) return c.json({ error: 'rule not found' }, 404);
+  const existing = (await all(c.env.DB,
+    'SELECT * FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NULL', rule.id)).map(mapTx);
+  return c.json(previewTermination(rule.id, existing, parsed.fromDate, today()));
+});
+app.post('/api/recurrence-rules/:id/terminate', async (c) => {
+  const parsed = parseTermination(await c.req.json().catch(() => ({})));
+  if (!parsed) return c.json({ error: 'fromDate (YYYY-MM-DD) is required' }, 400);
+  const rule = await loadRule(c.env, c.req.param('id'));
+  if (!rule) return c.json({ error: 'rule not found' }, 404);
+  const existing = (await all(c.env.DB,
+    'SELECT * FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NULL', rule.id)).map(mapTx);
+  const preview = previewTermination(rule.id, existing, parsed.fromDate, today());
+  // Never move an existing end_date later: that could let regeneration
+  // recreate rows a previous termination already removed.
+  const endDate = rule.endDate && rule.endDate < preview.endDate ? rule.endDate : preview.endDate;
+  const statements = preview.targets.map((t) =>
+    c.env.DB.prepare("UPDATE transactions SET deleted_at=datetime('now'), updated_at=datetime('now') WHERE id=?").bind(t.transactionId));
+  statements.push(c.env.DB.prepare(
+    "UPDATE recurrence_rules SET end_date=?, updated_at=datetime('now') WHERE id=?").bind(endDate, rule.id));
+  await c.env.DB.batch(statements);
+  return c.json({ ...preview, endDate, deletedCount: preview.deleteCount });
 });
 
 // ---------- cards ----------

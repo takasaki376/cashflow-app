@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries } from './balance';
 import { BusinessCalendar, equinoxDay, holidaySetForYear } from './holidays';
 import { generateOccurrences, isSameRecurrenceRule, planRegeneration, previewAmountRevision, previewTermination, reviseTransactionAmounts, terminateTransactions } from './recurrence';
-import { cycleDatesFor, parseUsageText, paymentNominalDateFor, plannedYenForCycle, previewBulkImport, summarizeCycle } from './card';
+import { cycleDatesFor, isCardTerminated, parseUsageText, paymentNominalDateFor, plannedYenForCycle, previewBulkImport, summarizeCycle } from './card';
 import type { Account, RecurrenceRule, Transaction } from './types';
 
 const account = (id: string, base = 500_000, min = 0): Account => ({
@@ -336,5 +336,21 @@ describe('card billing cycles (multiple cards, per-card planned amount)', () => 
     // payment forecast, so a rule amount revision must not change it.
     expect(plannedYenForCycle({ defaultPlannedYen: 80_000 })).toBe(80_000);
     expect(plannedYenForCycle({ defaultPlannedYen: 150_000 })).toBe(150_000);
+  });
+  it('card is terminated only when the rule ends before the current payment', () => {
+    const terms = { closingDay: 31, paymentDay: 27, paymentMonthOffset: 1 };
+    // Dec 2026 usage pays 2027-01-27: termination from today hides the card,
+    // termination after that payment keeps it current for now.
+    expect(isCardTerminated(terms, '2026-12-20', '2026-12-21')).toBe(true);
+    expect(isCardTerminated(terms, '2027-01-27', '2026-12-21')).toBe(false);
+    expect(isCardTerminated(terms, '2027-05-31', '2026-12-21')).toBe(false);
+    expect(isCardTerminated(terms, undefined, '2026-12-21')).toBe(false);
+  });
+  it('payment forecast stays at recorded amount when planned is lowered below it', () => {
+    const summary = summarizeCycle(150_000, [
+      { cycleId: 'c', usedDate: '2026-12-05', merchant: 'x', amountYen: 200_620 },
+    ]);
+    expect(summary.paymentForecastYen).toBe(200_620);
+    expect(summary.remainingYen).toBe(-50_620);
   });
 });

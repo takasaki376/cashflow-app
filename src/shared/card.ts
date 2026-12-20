@@ -135,3 +135,15 @@ export function cycleDatesFor(terms: CardTerms, date: ISODate): CardCycleDates {
 export function plannedYenForCycle(card: Pick<Card, 'defaultPlannedYen'>): number {
   return card.defaultPlannedYen;
 }
+
+/**
+ * A card stops being current once its linked rule was terminated before
+ * the current cycle's payment nominal date. A future termination keeps
+ * the card visible until that payment has passed.
+ */
+export function isCardTerminated(
+  terms: CardTerms, ruleEndDate: ISODate | undefined, date: ISODate,
+): boolean {
+  if (!ruleEndDate) return false;
+  return ruleEndDate < cycleDatesFor(terms, date).paymentNominalDate;
+}

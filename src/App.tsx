@@ -37,7 +37,19 @@ export default function App() {
   const [txs, setTxs] = useState<Transaction[]>(demoTransactions);
   const [usage, setUsage] = useState<CardUsageItem[]>(demoUsage);
   const [notifications, setNotifications] = useState<DemoNotification[]>(demoNotifications);
-  const [reference, setReference] = useState(demoReferenceItems);
+  const [reference, setReference] = useState<{ id: string; kind: string; title: string;
+    expectedDate?: string; amountYen?: number; converted: boolean }[]>(demoReferenceItems);
+  async function loadReference() {
+    const rows = await apiGet<{ id: string; kind: string; title: string;
+      expected_date: string | null; amount_yen: number | null;
+      converted_transaction_id: string | null; converted_rule_id: string | null }[]>('/api/reference-items');
+    setReference(rows.map((r) => ({
+      id: r.id, kind: r.kind, title: r.title,
+      expectedDate: r.expected_date ?? undefined,
+      amountYen: r.amount_yen ?? undefined,
+      converted: Boolean(r.converted_transaction_id || r.converted_rule_id),
+    })));
+  }
   const [message, setMessage] = useState('');
   const [cardTotals, setCardTotals] = useState<{ count: number; plannedYen: number; recordedYen: number } | null>(null);
 
@@ -55,6 +67,12 @@ export default function App() {
   }
   useEffect(() => { if (!demoMode) void loadCardTotals(); }, [demoMode]);
 
+  /** Reload transactions and home card totals together (both sides). */
+  async function reloadTxsAndCards() {
+    setTxs(await apiGet<Transaction[]>('/api/transactions'));
+    await loadCardTotals();
+  }
+
   useEffect(() => {
     (async () => {
       try {
@@ -64,6 +82,7 @@ export default function App() {
         ]);
         if (acc.length > 0) {
           setAccounts(acc); setTxs(transactions); setDemoMode(false);
+          await loadReference().catch(() => { /* keep demo list */ });
         }
       } catch { /* demo mode */ }
     })();
@@ -177,10 +196,7 @@ export default function App() {
         {view === 'card' && (
           <CardView usage={usage} setUsage={setUsage} demoMode={demoMode} notify={setMessage}
             goRules={() => setView('rules')}
-            onChanged={async () => {
-              setTxs(await apiGet<Transaction[]>('/api/transactions'));
-              await loadCardTotals();
-            }} />
+            onChanged={reloadTxsAndCards} />
         )}
 
         {view === 'notice' && (
@@ -204,13 +220,13 @@ export default function App() {
           <>
             <RuleForm accounts={accounts} demoMode={demoMode} notify={setMessage}
               onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])}
-              onReload={async () => setTxs(await apiGet<Transaction[]>('/api/transactions'))} />
+              onReload={reloadTxsAndCards} />
             <AmountRevision txs={txs} demoMode={demoMode} notify={setMessage}
               onReplaceTxs={setTxs}
-              onReload={async () => setTxs(await apiGet<Transaction[]>('/api/transactions'))} />
+              onReload={reloadTxsAndCards} />
             <RuleTermination txs={txs} demoMode={demoMode} notify={setMessage}
               onReplaceTxs={setTxs}
-              onReload={async () => setTxs(await apiGet<Transaction[]>('/api/transactions'))} />
+              onReload={reloadTxsAndCards} />
           </>
         )}
         {view === 'accounts' && (
@@ -228,11 +244,24 @@ export default function App() {
                 {r.converted
                   ? <span className="badge">変換済み</span>
                   : <button className="btn" onClick={async () => {
-                      await addTransaction({
-                        kind: 'expense', accountId: accounts[0].id, name: r.title,
-                        scheduledDate: r.expectedDate ?? todayIso(), amountYen: r.amountYen ?? 0, status: 'estimate',
-                      });
-                      setReference((prev) => prev.map((x) => x.id === r.id ? { ...x, converted: true } : x));
+                      if (!demoMode) {
+                        // Convert on the server so the reference item is marked
+                        // converted in the DB too (not just on this screen).
+                        await apiSend(`/api/reference-items/${r.id}/convert`, 'POST', {
+                          accountId: accounts[0].id, kind: 'expense',
+                          scheduledDate: r.expectedDate ?? todayIso(),
+                          amountYen: r.amountYen ?? 0,
+                        });
+                        await loadReference();
+                        await reloadTxsAndCards();
+                        setMessage('概算予定へ変換しました。日別・月別・口座別へ自動反映されます。');
+                      } else {
+                        await addTransaction({
+                          kind: 'expense', accountId: accounts[0].id, name: r.title,
+                          scheduledDate: r.expectedDate ?? todayIso(), amountYen: r.amountYen ?? 0, status: 'estimate',
+                        });
+                        setReference((prev) => prev.map((x) => x.id === r.id ? { ...x, converted: true } : x));
+                      }
                     }}>概算予定へ変換</button>}
               </div>
             ))}
@@ -482,9 +511,12 @@ function ApiCardView({ notify, goRules, onChanged }: {
             <div className="sub">{yen(summary.recordedYen)} / {yen(summary.plannedYen)}（{summary.usagePercent}%）</div>
             <h3>このカードの利用予定額を変更</h3>
             <p className="sub">
-              利用予定額と定期ルールの金額は同じ金額です。変更すると現在周期の予定額、
-              定期ルールの金額（現在周期の支払い分から未来分を再生成）、
-              支払い予定（利用予定額と記録済み利用額の大きい方）へ反映されます。
+              利用予定額と定期ルールの金額は同じ金額です。変更は、この周期
+              （{data.cycle.periodStart} 〜 {data.cycle.periodEnd} 利用分）の支払日
+              <b>{data.cycle.paymentDate}</b> の支払い予定と、それ以降の未来分へ反映されます。
+              それより前の支払い（前周期分）は変わりません。
+              支払い見込みは利用予定額と記録済み利用額の大きい方のため、
+              記録済み利用額より小さい予定額にしても支払い見込みは記録済み利用額のままです。
             </p>
             <div className="field"><label>利用予定額</label>
               <input inputMode="numeric" value={plannedInput} onChange={(e) => setPlannedInput(e.target.value)} /></div>
@@ -495,7 +527,10 @@ function ApiCardView({ notify, goRules, onChanged }: {
                 setData(res);
                 setCards((prev) => prev.map((c) => c.id === res.card.id ? res.card : c));
                 await onChanged();
-                notify(`「${res.card.name}」の利用予定額と定期ルールの金額を${yen(res.card.defaultPlannedYen)}に変更しました。支払い見込みは${yen(res.summary.paymentForecastYen)}です。`);
+                notify(`「${res.card.name}」の利用予定額と定期ルールの金額を${yen(res.card.defaultPlannedYen)}に変更しました。`
+                  + `${res.cycle.paymentDate} の支払い見込みは${yen(res.summary.paymentForecastYen)}で、日別残高にも反映されています。`
+                  + (res.summary.recordedYen > res.summary.plannedYen
+                    ? `記録済み利用額${yen(res.summary.recordedYen)}が予定額を上回るため、支払い見込みは記録済み利用額になっています。` : ''));
               }}>利用予定額を変更する</button>
           </section>
           <section className="grid g2">

@@ -1,11 +1,13 @@
 import { Hono } from 'hono';
 import { all, first, newId, run, type Env } from './db';
 import {
-  BusinessCalendar, addDays, addMonths, amountForDate, balanceOn, cycleDatesFor, findShortage,
-  generateOccurrences, holidaySetForYear, isSameRecurrenceRule, monthlySummaries,
+  BusinessCalendar, JAPAN_HOLIDAY_RULES, addDays, addMonths, amountForDate, balanceOn,
+  cycleDatesFor, findShortage,
+  generateOccurrences, isCardTerminated, isSameRecurrenceRule, monthlySummaries,
   occurrenceToTransaction, paymentNominalDateFor, planRegeneration, plannedYenForCycle,
   previewAmountRevision, previewBulkImport, previewTermination, summarizeCycle, usageDedupeKey,
-  type Account, type Card, type CardBillingCycle, type CardUsageItem, type RecurrenceRule,
+  type Account, type Card, type CardBillingCycle, type CardUsageItem, type HolidayException,
+  type HolidayRule, type RecurrenceRule,
   type Transaction,
 } from '../src/shared';
 
@@ -59,6 +61,33 @@ async function loadTransactions(env: Env): Promise<Transaction[]> {
   return (await all(env.DB, 'SELECT * FROM transactions WHERE deleted_at IS NULL ORDER BY scheduled_date')).map(mapTx);
 }
 const today = (): string => new Date().toISOString().slice(0, 10);
+
+/**
+ * Business calendar including user-registered holiday rules/exceptions.
+ * Saving a holiday rule alone must not leave generated rows on the old
+ * calendar: every generation path uses this, and the holiday endpoints
+ * regenerate future rows after a change.
+ */
+async function loadCalendar(env: Env): Promise<BusinessCalendar> {
+  const ruleRows = await all(env.DB, 'SELECT * FROM holiday_rules WHERE is_active=1');
+  const rules: HolidayRule[] = ruleRows.map((r) => ({
+    id: String(r.id), name: String(r.name), ruleType: r.rule_type as HolidayRule['ruleType'],
+    month: r.month == null ? undefined : Number(r.month),
+    day: r.day == null ? undefined : Number(r.day),
+    weekday: r.weekday == null ? undefined : Number(r.weekday),
+    nth: r.nth == null ? undefined : Number(r.nth),
+    specificDate: (r.specific_date as string) ?? undefined,
+    validFromYear: r.valid_from_year == null ? undefined : Number(r.valid_from_year),
+    validToYear: r.valid_to_year == null ? undefined : Number(r.valid_to_year),
+    isActive: true,
+  }));
+  const exRows = await all(env.DB, 'SELECT * FROM holiday_exceptions');
+  const exceptions: HolidayException[] = exRows.map((r) => ({
+    date: String(r.date), exceptionType: r.exception_type as HolidayException['exceptionType'],
+    name: (r.name as string) ?? undefined,
+  }));
+  return new BusinessCalendar([...JAPAN_HOLIDAY_RULES, ...rules], exceptions);
+}
 
 // ---------- accounts / categories ----------
 app.get('/api/accounts', async (c) => c.json(await loadAccounts(c.env)));
@@ -204,7 +233,7 @@ async function generateForRule(
   const rule = await loadRule(env, ruleId);
   if (!rule) return { created: 0, protected: 0 };
   const horizon = addMonths(today(), horizonMonths);
-  const occurrences = generateOccurrences(rule, horizon, new BusinessCalendar());
+  const occurrences = generateOccurrences(rule, horizon, await loadCalendar(env));
   const existing = (await all(env.DB,
     'SELECT * FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NULL', ruleId)).map(mapTx);
   // With fromDate, only rows whose nominal date is on/after it are recreated;
@@ -374,6 +403,15 @@ app.post('/api/recurrence-rules/:id/terminate', async (c) => {
   statements.push(c.env.DB.prepare(
     "UPDATE recurrence_rules SET end_date=?, updated_at=datetime('now') WHERE id=?").bind(endDate, rule.id));
   await c.env.DB.batch(statements);
+  // Keep the other side consistent: cycles must not keep pointing at the
+  // deleted payment rows, and a linked card whose current cycle can no
+  // longer be paid (rule ended before its payment date) drops out of
+  // GET /api/cards (see isCardCurrent) instead of lingering in the UI.
+  for (const t of preview.targets) {
+    await run(c.env.DB,
+      'UPDATE card_billing_cycles SET payment_transaction_id=NULL WHERE payment_transaction_id=?',
+      t.transactionId);
+  }
   return c.json({ ...preview, endDate, deletedCount: preview.deleteCount });
 });
 
@@ -438,7 +476,7 @@ async function ensureCurrentCycle(env: Env, cardId: string, date = today()): Pro
     cycleId = String(existing.id);
   } else {
     cycleId = newId();
-    const paymentDate = new BusinessCalendar().adjust(dates.paymentNominalDate, card.businessDayAdjustment);
+    const paymentDate = (await loadCalendar(env)).adjust(dates.paymentNominalDate, card.businessDayAdjustment);
     await run(env.DB,
       `INSERT INTO card_billing_cycles (id,card_id,period_start,period_end,payment_date,planned_yen,status)
        VALUES (?,?,?,?,?,?,'open')`,
@@ -486,7 +524,14 @@ async function syncCyclePayment(env: Env, cycleId: string): Promise<void> {
     }
   }
   if (txId) {
-    const tx = await first(env.DB, 'SELECT recurrence_rule_id FROM transactions WHERE id=?', txId);
+    const tx = await first(env.DB,
+      'SELECT recurrence_rule_id,status,is_overridden FROM transactions WHERE id=?', txId);
+    // Individually overridden / confirmed / actual payment rows are
+    // protected everywhere else; do not let a planned/usage sync silently
+    // overwrite them back (that would be a one-sided update in reverse).
+    if (tx && (Number(tx.is_overridden) === 1 || tx.status === 'actual' || tx.status === 'confirmed')) {
+      return;
+    }
     if (tx?.recurrence_rule_id) {
       // Rule-generated row: update the amount only, keep its date/status.
       await run(env.DB,
@@ -522,8 +567,23 @@ async function syncLinkedCardCycles(env: Env, ruleId: string): Promise<void> {
   for (const c of cycles) await syncCyclePayment(env, String(c.id));
 }
 
-app.get('/api/cards', async (c) =>
-  c.json((await all(c.env.DB, 'SELECT * FROM cards WHERE is_active=1 ORDER BY created_at')).map(mapCard)));
+/**
+ * A card is current unless its linked rule was terminated before the
+ * current cycle's payment nominal date (future termination keeps the card
+ * until that payment has passed; termination from today hides it at once).
+ */
+async function isCardCurrent(env: Env, card: Card): Promise<boolean> {
+  if (!card.recurrenceRuleId) return true;
+  const rule = await loadRule(env, card.recurrenceRuleId);
+  return !isCardTerminated(card, rule?.endDate, today());
+}
+app.get('/api/cards', async (c) => {
+  const cards = (await all(c.env.DB,
+    'SELECT * FROM cards WHERE is_active=1 ORDER BY created_at')).map(mapCard);
+  const current: Card[] = [];
+  for (const card of cards) if (await isCardCurrent(c.env, card)) current.push(card);
+  return c.json(current);
+});
 app.post('/api/cards', async (c) => {
   const b = await c.req.json<Row>();
   const recurrenceRuleId = typeof b.recurrenceRuleId === 'string' && b.recurrenceRuleId
@@ -587,23 +647,39 @@ app.put('/api/cards/:id/planned', async (c) => {
   }
   const card = await loadCard(c.env, c.req.param('id'));
   if (!card) return c.json({ error: 'card not found' }, 404);
+  if (!(await isCardCurrent(c.env, card))) {
+    return c.json({ error: 'card_terminated',
+      message: 'このカードの定期ルールは終了しているため、利用予定額を変更できません。' }, 409);
+  }
   await run(c.env.DB,
     "UPDATE cards SET default_planned_yen=?,version=version+1,updated_at=datetime('now') WHERE id=?",
     plannedYen, card.id);
   const cycleId = await ensureCurrentCycle(c.env, card.id);
   if (cycleId) {
-    await run(c.env.DB,
-      "UPDATE card_billing_cycles SET planned_yen=?,version=version+1,updated_at=datetime('now') WHERE id=?",
-      plannedYen, cycleId);
+    const cycleRow = await first(c.env.DB, 'SELECT * FROM card_billing_cycles WHERE id=?', cycleId);
+    const nominal = cycleRow ? mapCycle(cycleRow, card).paymentNominalDate : today();
+    // Update every already-created open cycle from the current payment on
+    // (not just the current one), stopping at a later scheduled revision.
+    let later: string | undefined;
     if (card.recurrenceRuleId) {
-      const cycleRow = await first(c.env.DB, 'SELECT * FROM card_billing_cycles WHERE id=?', cycleId);
-      if (cycleRow) {
-        const nominal = mapCycle(cycleRow, card).paymentNominalDate;
-        await upsertRuleAmount(c.env, card.recurrenceRuleId, nominal, plannedYen);
-        await generateForRule(c.env, card.recurrenceRuleId, 36, nominal);
-      }
+      const rule = await loadRule(c.env, card.recurrenceRuleId);
+      later = rule?.amounts.map((a) => a.effectiveFrom).filter((d) => d > nominal).sort()[0];
     }
-    await syncCyclePayment(c.env, cycleId);
+    const openRows = await all(c.env.DB,
+      `SELECT * FROM card_billing_cycles WHERE card_id=? AND status IN ('open','closed')`, card.id);
+    const targetCycleIds = openRows.map((r) => mapCycle(r, card))
+      .filter((cy) => cy.paymentNominalDate >= nominal && (!later || cy.paymentNominalDate < later))
+      .map((cy) => cy.id);
+    for (const id of targetCycleIds) {
+      await run(c.env.DB,
+        "UPDATE card_billing_cycles SET planned_yen=?,version=version+1,updated_at=datetime('now') WHERE id=?",
+        plannedYen, id);
+    }
+    if (card.recurrenceRuleId) {
+      await upsertRuleAmount(c.env, card.recurrenceRuleId, nominal, plannedYen);
+      await generateForRule(c.env, card.recurrenceRuleId, 36, nominal);
+    }
+    for (const id of targetCycleIds) await syncCyclePayment(c.env, id);
   }
   return c.json(await cycleResponse(c.env, cycleId ?? ''));
 });
@@ -637,13 +713,26 @@ app.post('/api/card-cycles', async (c) => {
   const id = newId();
   const nominal = paymentNominalDateFor(card, String(b.periodEnd));
   const paymentDate = typeof b.paymentDate === 'string' ? b.paymentDate
-    : new BusinessCalendar().adjust(nominal, card.businessDayAdjustment);
+    : (await loadCalendar(c.env)).adjust(nominal, card.businessDayAdjustment);
   await run(c.env.DB,
     `INSERT INTO card_billing_cycles (id,card_id,period_start,period_end,payment_date,planned_yen,status)
      VALUES (?,?,?,?,?,?,?)`,
     id, card.id, b.periodStart, b.periodEnd, paymentDate,
     b.plannedYen ?? plannedYenForCycle(card), b.status ?? 'open');
   await syncCyclePayment(c.env, id);
+  if (b.plannedYen != null && Number(b.plannedYen) !== card.defaultPlannedYen) {
+    // A cycle planned amount is the same value as the card/rule amount:
+    // never store a divergent one-sided value.
+    const plannedYen = Number(b.plannedYen);
+    await run(c.env.DB,
+      "UPDATE cards SET default_planned_yen=?,version=version+1,updated_at=datetime('now') WHERE id=?",
+      plannedYen, card.id);
+    if (card.recurrenceRuleId) {
+      await upsertRuleAmount(c.env, card.recurrenceRuleId, nominal, plannedYen);
+      await generateForRule(c.env, card.recurrenceRuleId, 36, nominal);
+    }
+    await syncCyclePayment(c.env, id);
+  }
   return c.json({ id }, 201);
 });
 app.get('/api/card-usage', async (c) => c.json(await loadUsage(c.env, c.req.query('cycleId') ?? '')));
@@ -754,10 +843,20 @@ app.post('/api/balance-checks', async (c) => {
     id, b.accountId, b.checkedDate, b.actualBalanceYen, calculated, difference, adjustmentId);
   return c.json({ id, calculatedBalanceYen: calculated, differenceYen: difference }, 201);
 });
-app.get('/api/holidays', (c) => {
+app.get('/api/holidays', async (c) => {
   const year = Number(c.req.query('year') ?? new Date().getFullYear());
-  return c.json({ year, dates: [...holidaySetForYear(year)].sort() });
+  const calendar = await loadCalendar(c.env);
+  const dates: string[] = [];
+  for (let d = `${year}-01-01`; d.startsWith(String(year)); d = addDays(d, 1)) {
+    if (calendar.isHoliday(d)) dates.push(d);
+  }
+  return c.json({ year, dates });
 });
+/** After a holiday change, regenerate future rows so dates stay in sync. */
+async function regenerateAllRules(env: Env): Promise<void> {
+  const rules = await all(env.DB, 'SELECT id FROM recurrence_rules WHERE is_active=1');
+  for (const r of rules) await generateForRule(env, String(r.id), 36);
+}
 app.get('/api/holiday-rules', async (c) => c.json(await all(c.env.DB, 'SELECT * FROM holiday_rules')));
 app.post('/api/holiday-rules', async (c) => {
   const b = await c.req.json<Row>();
@@ -767,6 +866,7 @@ app.post('/api/holiday-rules', async (c) => {
      VALUES (?,?,?,?,?,?,?,?,?,?)`,
     id, b.name, b.ruleType, b.month ?? null, b.day ?? null, b.weekday ?? null, b.nth ?? null,
     b.specificDate ?? null, b.validFromYear ?? null, b.validToYear ?? null);
+  await regenerateAllRules(c.env);
   return c.json({ id }, 201);
 });
 app.post('/api/holiday-exceptions', async (c) => {
@@ -774,6 +874,7 @@ app.post('/api/holiday-exceptions', async (c) => {
   const id = newId();
   await run(c.env.DB, 'INSERT INTO holiday_exceptions (id,date,exception_type,name,note) VALUES (?,?,?,?,?)',
     id, b.date, b.exceptionType, b.name ?? null, b.note ?? null);
+  await regenerateAllRules(c.env);
   return c.json({ id }, 201);
 });
 

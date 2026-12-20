@@ -26,15 +26,26 @@ bun run build
 bun run dev       # Vite dev server（/api は localhost:8787 へプロキシ）
 ```
 
-APIをローカルで動かす場合:
+APIをローカルで動かす場合（Cloudflareアカウントは不要です。ローカルD1を使います）:
 
 ```bash
-bunx wrangler d1 create cashflow-db   # 初回のみ。database_id を wrangler.toml に反映
-bun run db:migrate:local
+bun run db:migrate:local   # 初回のみ: ローカルD1にテーブルを作成
 # 任意: 架空のデモデータを入れる
 bunx wrangler d1 execute cashflow-db --local --file=db/seed-demo.sql
-bun run dev:worker                   # wrangler dev（別ターミナルで bun run dev）
+bun run dev:worker         # フロントをビルドしてAPI起動（localhost:8787、ローカル用に認証バイパス）
+bun run dev                # 別ターミナルでフロント（/api を 8787 へプロキシ）
 ```
+
+`bun run dev:worker` は `--var ENVIRONMENT:development` 付きで起動するため、ローカルでは
+Cloudflare Accessヘッダの検証をバイパスします（`wrangler.toml` の `ENVIRONMENT = "production"` は
+デプロイ用なので変更しないでください）。
+
+画面がデモモードのままの場合は、次を確認してください。
+
+- `curl http://localhost:8787/api/health` が `{"ok":true}` を返すか
+- `curl http://localhost:8787/api/accounts` が401なら認証バイパスが効いていません
+  （`bun run dev:worker` で起動しているか確認）
+- 500ならローカルD1のマイグレーション未適用の可能性があります（`bun run db:migrate:local`）
 
 APIに接続できない場合、画面は仮データのデモモードで表示され、その旨が画面上部に出ます。
 

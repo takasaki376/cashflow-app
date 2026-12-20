@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries } from './balance';
 import { BusinessCalendar, equinoxDay, holidaySetForYear } from './holidays';
-import { generateOccurrences, planRegeneration, previewAmountRevision, reviseTransactionAmounts } from './recurrence';
+import { generateOccurrences, isSameRecurrenceRule, planRegeneration, previewAmountRevision, reviseTransactionAmounts } from './recurrence';
 import { parseUsageText, previewBulkImport, summarizeCycle } from './card';
 import type { Account, RecurrenceRule, Transaction } from './types';
 
@@ -217,5 +217,21 @@ describe('amount revision (bulk overwrite of future rows)', () => {
     expect(byDate.get('2027-10-25')).toBe(320_000);
     expect(result.changedCount).toBe(2);
     expect(result.protectedCount).toBe(3);
+  });
+});
+
+describe('duplicate recurrence rule detection', () => {
+  const rule = {
+    id: 'r1', name: '給与', kind: 'income' as const, accountId: 'a1', intervalMonths: 1,
+    dayOfMonth: 25, startDate: '2026-12-01', businessDayAdjustment: 'previous' as const,
+    defaultStatus: 'forecast' as const, isActive: true,
+    amounts: [{ effectiveFrom: '2026-12-01', amountYen: 300000 }],
+  };
+  it('identical rule (different id) is the same', () => {
+    expect(isSameRecurrenceRule(rule, { ...rule, id: 'r2' })).toBe(true);
+  });
+  it('different amount or start date is not the same', () => {
+    expect(isSameRecurrenceRule(rule, { ...rule, amounts: [{ effectiveFrom: '2026-12-01', amountYen: 310000 }] })).toBe(false);
+    expect(isSameRecurrenceRule(rule, { ...rule, startDate: '2027-01-01' })).toBe(false);
   });
 });

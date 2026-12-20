@@ -446,7 +446,13 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
             amounts: [{ effectiveFrom: startDate, amountYen: Number(amount) }],
           };
           if (!demoMode) {
-            const created = await apiSend<{ id: string }>('/api/recurrence-rules', 'POST', rule);
+            let created: { id: string };
+            try {
+              created = await apiSend<{ id: string }>('/api/recurrence-rules', 'POST', rule);
+            } catch (e) {
+              notify(e instanceof Error ? e.message : '登録できませんでした。');
+              return;
+            }
             const result = await apiSend<{ created: number }>(`/api/recurrence-rules/${created.id}/generate`, 'POST', { horizonMonths: 36 });
             await onReload();
             notify(`定期ルールを登録し、${result.created}件の予定を生成しました。日別残高と36か月に反映されています。`);

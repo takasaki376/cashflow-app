@@ -186,3 +186,20 @@ export function reviseTransactionAmounts(
   const protectedCount = Object.values(protectedBreakdown).reduce((s, n) => s + n, 0);
   return { transactions: next, changedCount, protectedCount, protectedBreakdown };
 }
+
+/** True when two rules would generate exactly the same occurrences. */
+export function isSameRecurrenceRule(a: RecurrenceRule, b: RecurrenceRule): boolean {
+  const norm = (r: RecurrenceRule) => JSON.stringify({
+    name: r.name.trim(), kind: r.kind,
+    accountId: r.accountId ?? null, fromAccountId: r.fromAccountId ?? null,
+    toAccountId: r.toAccountId ?? null, categoryId: r.categoryId ?? null,
+    intervalMonths: r.intervalMonths ?? 1, dayOfMonth: r.dayOfMonth ?? 1,
+    isMonthEnd: !!r.isMonthEnd, startDate: r.startDate, endDate: r.endDate ?? null,
+    maxOccurrences: r.maxOccurrences ?? null,
+    businessDayAdjustment: r.businessDayAdjustment ?? 'none',
+    defaultStatus: r.defaultStatus ?? 'forecast',
+    amounts: [...(r.amounts ?? [])].sort((x, y) => x.effectiveFrom.localeCompare(y.effectiveFrom))
+      .map((x) => [x.effectiveFrom, x.amountYen]),
+  });
+  return norm(a) === norm(b);
+}

@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { all, first, newId, run, type Env } from './db';
 import {
   BusinessCalendar, addMonths, balanceOn, findShortage, generateOccurrences,
-  holidaySetForYear, monthlySummaries, occurrenceToTransaction, planRegeneration,
+  holidaySetForYear, isSameRecurrenceRule, monthlySummaries, occurrenceToTransaction, planRegeneration,
   previewAmountRevision, previewBulkImport, summarizeCycle, usageDedupeKey,
   type Account, type CardUsageItem, type RecurrenceRule, type Transaction,
 } from '../src/shared';
@@ -162,6 +162,18 @@ app.get('/api/recurrence-rules', async (c) => {
 });
 app.post('/api/recurrence-rules', async (c) => {
   const b = await c.req.json<RecurrenceRule>();
+  // Prevent registering the exact same rule twice: an identical rule would
+  // double every generated occurrence.
+  const existingIds = await all(c.env.DB, 'SELECT id FROM recurrence_rules WHERE is_active=1');
+  for (const r of existingIds) {
+    const existing = await loadRule(c.env, String(r.id));
+    if (existing && isSameRecurrenceRule(existing, b)) {
+      return c.json({
+        error: 'duplicate_rule', existingId: existing.id,
+        message: `「${existing.name}」は登録済みです。同じデータのため、更新対象外として登録しませんでした。`,
+      }, 409);
+    }
+  }
   const id = newId();
   await run(c.env.DB,
     `INSERT INTO recurrence_rules (id,name,kind,account_id,from_account_id,to_account_id,category_id,

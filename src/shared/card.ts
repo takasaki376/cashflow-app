@@ -1,4 +1,5 @@
-import type { ISODate } from './types';
+import { addDays, addMonths, lastDayOfMonth } from './dates';
+import type { Card, ISODate } from './types';
 
 export interface CardUsageItem {
   id?: string;
@@ -81,4 +82,57 @@ export function parseUsageText(text: string, cycleId: string): CardUsageItem[] {
     items.push({ cycleId, usedDate: date, merchant, amountYen: amount, source: 'muse_browser' });
   }
   return items;
+}
+
+
+export type CardTerms = Pick<Card, 'closingDay' | 'paymentDay' | 'paymentMonthOffset'>;
+
+export interface CardCycleDates {
+  periodStart: ISODate;
+  periodEnd: ISODate;
+  paymentNominalDate: ISODate;
+}
+
+const clampedDay = (ym: string, day: number): ISODate => {
+  const [y, m] = ym.split('-').map(Number);
+  return `${ym}-${String(Math.min(day, lastDayOfMonth(y, m))).padStart(2, '0')}`;
+};
+
+/** Closing date of the cycle containing `date` (the first closing on/after it). */
+export function closingDateFor(terms: CardTerms, date: ISODate): ISODate {
+  const thisMonth = clampedDay(date.slice(0, 7), terms.closingDay);
+  if (date <= thisMonth) return thisMonth;
+  return clampedDay(addMonths(`${date.slice(0, 7)}-01`, 1).slice(0, 7), terms.closingDay);
+}
+
+/** Nominal payment date for a cycle closing on `periodEnd`. */
+export function paymentNominalDateFor(terms: CardTerms, periodEnd: ISODate): ISODate {
+  const ym = addMonths(`${periodEnd.slice(0, 7)}-01`, terms.paymentMonthOffset).slice(0, 7);
+  return clampedDay(ym, terms.paymentDay);
+}
+
+/**
+ * Usage period and nominal payment date of the billing cycle containing
+ * `date`. The period runs from the day after the previous closing date to
+ * the closing date; payment is `paymentMonthOffset` months after the
+ * closing month, on `paymentDay` (clamped to month end).
+ */
+export function cycleDatesFor(terms: CardTerms, date: ISODate): CardCycleDates {
+  const periodEnd = closingDateFor(terms, date);
+  const prevClosing = clampedDay(addMonths(`${periodEnd.slice(0, 7)}-01`, -1).slice(0, 7), terms.closingDay);
+  return {
+    periodStart: addDays(prevClosing, 1),
+    periodEnd,
+    paymentNominalDate: paymentNominalDateFor(terms, periodEnd),
+  };
+}
+
+/**
+ * 利用予定額 for a new cycle: the amount entered per card
+ * (cards.default_planned_yen). The linked recurrence rule's amount is only
+ * the initial payment forecast; revising the rule amount does not change
+ * the card's planned amount.
+ */
+export function plannedYenForCycle(card: Pick<Card, 'defaultPlannedYen'>): number {
+  return card.defaultPlannedYen;
 }

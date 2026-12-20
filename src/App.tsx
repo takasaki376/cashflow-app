@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   addMonths, addMonthsToYm, balanceOn, dailyBalances, expandMovements, findShortage,
-  generateOccurrences, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
+  amountForDate, generateOccurrences, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
   previewAmountRevision, previewBulkImport, previewTermination, reviseTransactionAmounts,
   summarizeCycle, terminateTransactions,
-  type Account, type AmountRevisionPreview, type CardUsageItem, type RecurrenceRule,
+  type Account, type AmountRevisionPreview, type Card, type CardBillingCycle,
+  type CardCycleSummary, type CardUsageItem, type RecurrenceRule,
   type TerminationPreview, type Transaction,
 } from './shared';
 import { demoAccounts, demoCard, demoNotifications, demoReferenceItems, demoTransactions, demoUsage, type DemoNotification } from './demoData';
@@ -32,6 +33,21 @@ export default function App() {
   const [notifications, setNotifications] = useState<DemoNotification[]>(demoNotifications);
   const [reference, setReference] = useState(demoReferenceItems);
   const [message, setMessage] = useState('');
+  const [cardTotals, setCardTotals] = useState<{ count: number; plannedYen: number; recordedYen: number } | null>(null);
+
+  async function loadCardTotals() {
+    try {
+      const cards = await apiGet<Card[]>('/api/cards');
+      const cycles = await Promise.all(cards.map((card) =>
+        apiSend<CardCycleResponse>(`/api/cards/${card.id}/current-cycle`, 'POST', {})));
+      setCardTotals({
+        count: cards.length,
+        plannedYen: cycles.reduce((sum, r) => sum + r.summary.plannedYen, 0),
+        recordedYen: cycles.reduce((sum, r) => sum + r.summary.recordedYen, 0),
+      });
+    } catch { /* keep previous totals */ }
+  }
+  useEffect(() => { if (!demoMode) void loadCardTotals(); }, [demoMode]);
 
   useEffect(() => {
     (async () => {
@@ -54,7 +70,10 @@ export default function App() {
     [accounts, txs, horizon],
   );
   const monthly = useMemo(() => monthlySummaries(accounts, txs, todayIso().slice(0, 7), 36), [accounts, txs]);
-  const cardSummary = summarizeCycle(demoCard.plannedYen, usage);
+  const cardSummary = demoMode
+    ? summarizeCycle(demoCard.plannedYen, usage)
+    : summarizeCycle(cardTotals?.plannedYen ?? 0,
+        [{ cycleId: '', usedDate: todayIso(), merchant: '', amountYen: cardTotals?.recordedYen ?? 0 }]);
   const total = accounts.reduce((s, a) => s + balanceOn(a, txs, todayIso()), 0);
   const upcoming = txs.filter((t) => t.scheduledDate >= todayIso()).sort((a, b) => a.scheduledDate.localeCompare(b.scheduledDate)).slice(0, 8);
   const accountName = (id?: string) => accounts.find((a) => a.id === id)?.name ?? '';
@@ -99,7 +118,11 @@ export default function App() {
               <div className="card"><div className="label">最低残高を下回る見込み</div>
                 <div className="num" style={{ color: shortages.length ? '#b4553f' : '#27785c' }}>{shortages.length ? `${shortages.length}口座` : 'なし'}</div>
                 <div className="sub">36か月先まで</div></div>
-              <div className="card"><div className="label">カード使える残り</div><div className="num">{yen(cardSummary.remainingYen)}</div><div className="sub">利用予定 {yen(cardSummary.plannedYen)}</div></div>
+              <div className="card"><div className="label">カード使える残り</div><div className="num">{yen(cardSummary.remainingYen)}</div>
+                <div className="sub">{demoMode ? `利用予定 ${yen(cardSummary.plannedYen)}`
+                  : cardTotals && cardTotals.count > 0
+                    ? `${cardTotals.count}枚合計・利用予定 ${yen(cardSummary.plannedYen)}・記録済み ${yen(cardSummary.recordedYen)}`
+                    : 'カード未登録'}</div></div>
               <div className="card"><div className="label">修繕積立金（別枠累計）</div><div className="num">{yen(0)}</div><div className="sub">口座残高には含めません</div></div>
             </section>
             {shortages.map(({ account, shortage }) => shortage && (
@@ -146,7 +169,12 @@ export default function App() {
         )}
 
         {view === 'card' && (
-          <CardView usage={usage} setUsage={setUsage} demoMode={demoMode} notify={setMessage} />
+          <CardView usage={usage} setUsage={setUsage} demoMode={demoMode} notify={setMessage}
+            goRules={() => setView('rules')}
+            onChanged={async () => {
+              setTxs(await apiGet<Transaction[]>('/api/transactions'));
+              await loadCardTotals();
+            }} />
         )}
 
         {view === 'notice' && (
@@ -279,8 +307,8 @@ function DailyView({ accounts, txs, goTransfer }: { accounts: Account[]; txs: Tr
   );
 }
 
-function CardView({ usage, setUsage, demoMode, notify }: {
-  usage: CardUsageItem[]; setUsage: (u: CardUsageItem[]) => void; demoMode: boolean; notify: (m: string) => void;
+function DemoCardView({ usage, setUsage, notify }: {
+  usage: CardUsageItem[]; setUsage: (u: CardUsageItem[]) => void; notify: (m: string) => void;
 }) {
   const summary = summarizeCycle(demoCard.plannedYen, usage);
   const [paste, setPaste] = useState('');
@@ -325,16 +353,225 @@ function CardView({ usage, setUsage, demoMode, notify }: {
           <div className="row"><span>合計</span><b>{yen(preview.totalYen)}</b></div>
           <div className="row"><span>重複候補</span>{preview.duplicates.length
             ? <span className="badge warnb">{preview.duplicates.length}件 要確認</span> : <b>なし</b>}</div>
-          <button className="btn" disabled={preview.accepted.length === 0} onClick={async () => {
-            if (!demoMode) {
-              await apiSend('/api/card-usage/bulk-import', 'POST', { cardId: demoCard.id, cycleId: 'demo-cycle', items: incoming });
-            }
+          <button className="btn" disabled={preview.accepted.length === 0} onClick={() => {
             setUsage([...usage, ...preview.accepted]);
             setPaste('');
             notify(`${preview.accepted.length}件を取り込みました。重複候補${preview.duplicates.length}件は除外しました。`);
           }}>確認して取り込む</button>
         </div>
       </section>
+    </>
+  );
+}
+
+interface CardCycleResponse {
+  card: Card;
+  cycle: CardBillingCycle;
+  usage: CardUsageItem[];
+  summary: CardCycleSummary;
+}
+
+function CardView({ usage, setUsage, demoMode, notify, goRules, onChanged }: {
+  usage: CardUsageItem[]; setUsage: (u: CardUsageItem[]) => void; demoMode: boolean;
+  notify: (m: string) => void; goRules: () => void; onChanged: () => Promise<void>;
+}) {
+  if (demoMode) return <DemoCardView usage={usage} setUsage={setUsage} notify={notify} />;
+  return <ApiCardView notify={notify} goRules={goRules} onChanged={onChanged} />;
+}
+
+function ApiCardView({ notify, goRules, onChanged }: {
+  notify: (m: string) => void; goRules: () => void; onChanged: () => Promise<void>;
+}) {
+  const [cards, setCards] = useState<Card[]>([]);
+  const [rules, setRules] = useState<RecurrenceRule[]>([]);
+  const [selectedId, setSelectedId] = useState('');
+  const [data, setData] = useState<CardCycleResponse | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [plannedInput, setPlannedInput] = useState('');
+  const [paste, setPaste] = useState('');
+  const [merchant, setMerchant] = useState('');
+  const [amount, setAmount] = useState('');
+  const [usedDate, setUsedDate] = useState(todayIso());
+  // Link-an-existing-rule form
+  const [linkRuleId, setLinkRuleId] = useState('');
+  const [linkClosingDay, setLinkClosingDay] = useState('15');
+  const [linkOffset, setLinkOffset] = useState('1');
+  const [linkPlanned, setLinkPlanned] = useState('');
+
+  async function loadCycle(cardId: string) {
+    const res = await apiSend<CardCycleResponse>(`/api/cards/${cardId}/current-cycle`, 'POST', {});
+    setData(res);
+    setPlannedInput(String(res.card.defaultPlannedYen));
+    return res;
+  }
+  async function loadAll(selectId?: string) {
+    const [cardList, ruleList] = await Promise.all([
+      apiGet<Card[]>('/api/cards'),
+      apiGet<RecurrenceRule[]>('/api/recurrence-rules'),
+    ]);
+    setCards(cardList);
+    setRules(ruleList);
+    setLoaded(true);
+    const target = selectId ?? (cardList.some((c) => c.id === selectedId) ? selectedId : cardList[0]?.id);
+    if (target) {
+      setSelectedId(target);
+      await loadCycle(target);
+    } else {
+      setData(null);
+    }
+  }
+  useEffect(() => { void loadAll().catch(() => setLoaded(true)); }, []);
+
+  const summary = data?.summary;
+  const incoming = useMemo(
+    () => (data ? parseUsageText(paste, data.cycle.id) : []), [paste, data]);
+  const preview = useMemo(
+    () => (data ? previewBulkImport(data.card.id, incoming, data.usage) : null), [data, incoming]);
+  const linkableRules = rules.filter((r) => r.kind === 'expense'
+    && !cards.some((c) => c.recurrenceRuleId === r.id));
+  const linkRule = linkableRules.find((r) => r.id === linkRuleId) ?? linkableRules[0];
+
+  return (
+    <>
+      <header className="top"><div><h1>カード消込</h1>
+        <div className="sub">{data
+          ? `${data.card.name}・利用期間 ${data.cycle.periodStart} 〜 ${data.cycle.periodEnd}・${data.cycle.paymentDate} 支払い分`
+          : 'カードごとに利用予定額を入力し、明細で消し込みます'}</div></div>
+        {data && <span className="badge">見込み</span>}</header>
+
+      {loaded && cards.length === 0 && (
+        <section className="card">
+          <h2>カードがまだ登録されていません</h2>
+          <p className="sub">
+            「定期ルール」画面で種別=支出のルールを作るときに「クレジットカード支払い」に
+            チェックを入れ、締め日・支払月・利用予定額を入力すると、カードとして登録されます。
+            すでにカード支払いの定期ルールを作ってある場合は、下のフォームでそのルールに
+            カード条件を付けることもできます。
+          </p>
+          <button className="btn" onClick={goRules}>定期ルール画面へ</button>
+        </section>
+      )}
+
+      {cards.length > 0 && (
+        <div className="field"><label>カード</label>
+          <select value={data?.card.id ?? selectedId} onChange={async (e) => {
+            setSelectedId(e.target.value);
+            await loadCycle(e.target.value);
+          }}>
+            {cards.map((c) => <option key={c.id} value={c.id}>{c.name}（利用予定 {yen(c.defaultPlannedYen)}）</option>)}
+          </select></div>
+      )}
+
+      {data && summary && (
+        <>
+          <section className="grid g4">
+            <div className="card"><div className="label">利用予定金額</div><div className="num">{yen(summary.plannedYen)}</div></div>
+            <div className="card"><div className="label">記録済み利用</div><div className="num">{yen(summary.recordedYen)}</div></div>
+            <div className="card"><div className="label">使える残り</div><div className="num" style={{ color: summary.remainingYen < 0 ? '#b4553f' : '#27785c' }}>{yen(summary.remainingYen)}</div></div>
+            <div className="card"><div className="label">支払い見込み</div><div className="num">{yen(summary.paymentForecastYen)}</div></div>
+          </section>
+          <section className="card"><h2>消込状況</h2>
+            <div className="bar"><i style={{ width: `${Math.min(100, summary.usagePercent)}%` }} /></div>
+            <div className="sub">{yen(summary.recordedYen)} / {yen(summary.plannedYen)}（{summary.usagePercent}%）</div>
+            <h3>このカードの利用予定額を変更</h3>
+            <p className="sub">
+              利用予定額はカードごとに入力する金額です。変更すると現在周期の予定額と
+              支払い予定（利用予定額と記録済み利用額の大きい方）へ反映されます。
+              定期ルールの金額改定では上書きされません。
+            </p>
+            <div className="field"><label>利用予定額</label>
+              <input inputMode="numeric" value={plannedInput} onChange={(e) => setPlannedInput(e.target.value)} /></div>
+            <button className="btn" disabled={plannedInput === '' || Number(plannedInput) < 0}
+              onClick={async () => {
+                const res = await apiSend<CardCycleResponse>(
+                  `/api/cards/${data.card.id}/planned`, 'PUT', { plannedYen: Number(plannedInput) });
+                setData(res);
+                setCards((prev) => prev.map((c) => c.id === res.card.id ? res.card : c));
+                await onChanged();
+                notify(`「${res.card.name}」の利用予定額を${yen(res.card.defaultPlannedYen)}に変更しました。支払い見込みは${yen(res.summary.paymentForecastYen)}です。`);
+              }}>利用予定額を変更する</button>
+          </section>
+          <section className="grid g2">
+            <div className="card"><h2>利用明細（全件）</h2>
+              {data.usage.map((u, i) => (
+                <div key={u.id ?? i} className="row stack-mobile"><span>{u.usedDate}　{u.merchant}</span><b className="amt">{yen(u.amountYen)}</b></div>
+              ))}
+              {data.usage.length === 0 && <p className="sub">まだ明細が記録されていません。</p>}
+              <h3>明細を1件追加</h3>
+              <div className="field"><label>利用日</label><input type="date" value={usedDate} onChange={(e) => setUsedDate(e.target.value)} /></div>
+              <div className="field"><label>店名・内容</label><input value={merchant} onChange={(e) => setMerchant(e.target.value)} placeholder="例：スーパー" /></div>
+              <div className="field"><label>金額（返品・取消はマイナス）</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="例：8420" /></div>
+              <button className="btn" disabled={!merchant || !amount} onClick={async () => {
+                await apiSend('/api/card-usage', 'POST', {
+                  cardId: data.card.id, cycleId: data.cycle.id, usedDate, merchant,
+                  amountYen: Number(amount), source: 'manual',
+                });
+                setMerchant(''); setAmount('');
+                await loadCycle(data.card.id);
+                await onChanged();
+                notify('明細を記録しました。使える残り額と支払い見込みが更新されます。');
+              }}>記録する</button>
+            </div>
+            <div className="card"><h2>一括入力</h2>
+              <p className="sub">1行に「日付・店名・金額」をタブまたはカンマ区切りで貼り付けてください。選択中のカードの現在周期へ取り込みます。</p>
+              <textarea rows={7} value={paste} onChange={(e) => setPaste(e.target.value)}
+                placeholder={'2026-12-21\tスーパー\t3,240\n2026-12-22\t書店\t1,980'} />
+              <div className="row"><span>取り込み候補</span><b>{incoming.length}件</b></div>
+              <div className="row"><span>合計</span><b>{yen(preview?.totalYen ?? 0)}</b></div>
+              <div className="row"><span>重複候補</span>{preview && preview.duplicates.length
+                ? <span className="badge warnb">{preview.duplicates.length}件 要確認</span> : <b>なし</b>}</div>
+              <button className="btn" disabled={!preview || preview.accepted.length === 0} onClick={async () => {
+                const result = await apiSend<{ imported: number; skippedDuplicates: number }>(
+                  '/api/card-usage/bulk-import', 'POST',
+                  { cardId: data.card.id, cycleId: data.cycle.id, items: incoming });
+                setPaste('');
+                await loadCycle(data.card.id);
+                await onChanged();
+                notify(`${result.imported}件を取り込みました。重複候補${result.skippedDuplicates}件は除外しました。`);
+              }}>確認して取り込む</button>
+            </div>
+          </section>
+        </>
+      )}
+
+      {loaded && linkableRules.length > 0 && (
+        <section className="card narrow">
+          <h2>既存の定期ルールにカード条件を付ける</h2>
+          <p className="sub">
+            すでに作ってあるカード支払いの定期ルールを、そのままカードとして登録します。
+            生成済みの支払い予定がそのまま支払い行になるため、二重計上にはなりません。
+          </p>
+          <div className="field"><label>対象ルール（支出）</label>
+            <select value={linkRule?.id ?? ''} onChange={(e) => setLinkRuleId(e.target.value)}>
+              {linkableRules.map((r) => <option key={r.id} value={r.id}>{r.name}（毎月{r.dayOfMonth}日・{yen(amountForDate(r, todayIso()))}）</option>)}
+            </select></div>
+          <div className="field"><label>締め日</label>
+            <input inputMode="numeric" value={linkClosingDay} onChange={(e) => setLinkClosingDay(e.target.value)} placeholder="例：15" /></div>
+          <div className="field"><label>支払月（締め月から）</label>
+            <select value={linkOffset} onChange={(e) => setLinkOffset(e.target.value)}>
+              <option value="0">当月</option><option value="1">翌月</option><option value="2">翌々月</option>
+            </select></div>
+          <div className="field"><label>利用予定額（カードごと）</label>
+            <input inputMode="numeric" value={linkPlanned} onChange={(e) => setLinkPlanned(e.target.value)}
+              placeholder={linkRule ? `例：${amountForDate(linkRule, todayIso())}` : ''} /></div>
+          <button className="btn wide" disabled={!linkRule || !linkClosingDay} onClick={async () => {
+            if (!linkRule) return;
+            try {
+              const created = await apiSend<{ id: string }>('/api/cards', 'POST', {
+                recurrenceRuleId: linkRule.id,
+                closingDay: Number(linkClosingDay),
+                paymentMonthOffset: Number(linkOffset),
+                defaultPlannedYen: linkPlanned === '' ? amountForDate(linkRule, todayIso()) : Number(linkPlanned),
+              });
+              await loadAll(created.id);
+              await onChanged();
+              notify(`「${linkRule.name}」をカードとして登録しました。`);
+            } catch (e) {
+              notify(e instanceof Error ? e.message : '登録できませんでした。');
+            }
+          }}>カードとして登録する</button>
+        </section>
+      )}
     </>
   );
 }
@@ -427,6 +664,11 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
   const [adjustment, setAdjustment] = useState<'none' | 'previous' | 'next'>('next');
   const [startDate, setStartDate] = useState(todayIso());
   const [maxOccurrences, setMaxOccurrences] = useState('');
+  const [isCard, setIsCard] = useState(false);
+  const [closingDay, setClosingDay] = useState('15');
+  const [paymentOffset, setPaymentOffset] = useState('1');
+  const [plannedAmount, setPlannedAmount] = useState('');
+  const cardMode = kind === 'expense' && isCard;
   return (
     <>
       <header className="top"><div><h1>定期ルール</h1><div className="sub">登録すると36か月分の予定を実体化します。個別回だけ後から上書きできます。</div></div></header>
@@ -440,15 +682,38 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
           <select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
             {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
           </select></div>
-        <div className="field"><label>金額</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
-        <div className="field"><label>毎月の発生日</label><input inputMode="numeric" value={day} onChange={(e) => setDay(e.target.value)} /></div>
+        {kind === 'expense' && (
+          <div className="field"><label>
+            <input type="checkbox" checked={isCard} onChange={(e) => setIsCard(e.target.checked)} />
+            {' '}クレジットカード支払い
+          </label></div>
+        )}
+        <div className="field"><label>{cardMode ? '金額（支払い見込みの初期値）' : '金額'}</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
+        <div className="field"><label>{cardMode ? '支払日（毎月）' : '毎月の発生日'}</label><input inputMode="numeric" value={day} onChange={(e) => setDay(e.target.value)} /></div>
+        {cardMode && (
+          <>
+            <div className="field"><label>締め日</label>
+              <input inputMode="numeric" value={closingDay} onChange={(e) => setClosingDay(e.target.value)} placeholder="例：15" /></div>
+            <div className="field"><label>支払月（締め月から）</label>
+              <select value={paymentOffset} onChange={(e) => setPaymentOffset(e.target.value)}>
+                <option value="0">当月</option><option value="1">翌月</option><option value="2">翌々月</option>
+              </select></div>
+            <div className="field"><label>利用予定額（このカードの予定額）</label>
+              <input inputMode="numeric" value={plannedAmount} onChange={(e) => setPlannedAmount(e.target.value)}
+                placeholder={amount ? `空欄なら金額と同じ ${amount}` : '例：120000'} /></div>
+            <p className="sub">
+              利用予定額はカードごとに保持され、カード消込画面で変更できます。
+              ルールの金額は支払い見込みの初期値で、金額改定しても利用予定額は上書きされません。
+            </p>
+          </>
+        )}
         <div className="field"><label>休日ずれ</label>
           <select value={adjustment} onChange={(e) => setAdjustment(e.target.value as typeof adjustment)}>
             <option value="previous">前営業日</option><option value="next">翌営業日</option><option value="none">ずらさない</option>
           </select></div>
         <div className="field"><label>開始日</label><input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} /></div>
         <div className="field"><label>全回数（分割支払いのみ、任意）</label><input inputMode="numeric" value={maxOccurrences} onChange={(e) => setMaxOccurrences(e.target.value)} /></div>
-        <button className="btn wide" disabled={!name || !amount || !accountId} onClick={async () => {
+        <button className="btn wide" disabled={!name || !amount || !accountId || (cardMode && !closingDay)} onClick={async () => {
           const rule = {
             id: `local-rule-${Date.now()}`, name, kind, accountId, intervalMonths: 1,
             dayOfMonth: Number(day), startDate, businessDayAdjustment: adjustment,
@@ -465,12 +730,33 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
               return;
             }
             const result = await apiSend<{ created: number }>(`/api/recurrence-rules/${created.id}/generate`, 'POST', { horizonMonths: 36 });
+            if (cardMode) {
+              try {
+                await apiSend('/api/cards', 'POST', {
+                  name, paymentAccountId: accountId,
+                  closingDay: Number(closingDay), paymentDay: Number(day),
+                  paymentMonthOffset: Number(paymentOffset),
+                  businessDayAdjustment: adjustment,
+                  defaultPlannedYen: plannedAmount === '' ? Number(amount) : Number(plannedAmount),
+                  recurrenceRuleId: created.id,
+                });
+              } catch (e) {
+                await onReload();
+                notify(`定期ルールは登録しましたが、カード登録に失敗しました：${e instanceof Error ? e.message : ''} カード消込画面の「既存の定期ルールにカード条件を付ける」から登録できます。`);
+                return;
+              }
+              await onReload();
+              notify(`定期ルールとカード「${name}」を登録し、${result.created}件の支払い予定を生成しました。カード消込画面で明細を消し込めます。`);
+              return;
+            }
             await onReload();
             notify(`定期ルールを登録し、${result.created}件の予定を生成しました。日別残高と36か月に反映されています。`);
           } else {
             const occ = generateOccurrences(rule, addMonths(todayIso(), 36));
             onGenerated(occ.map((o, i) => occurrenceToTransaction(rule, o, `local-${Date.now()}-${i}`)));
-            notify(`定期ルールを登録し、${occ.length}件の予定を生成しました（デモ）。`);
+            notify(cardMode
+              ? `定期ルールを登録し、${occ.length}件の予定を生成しました（デモのためカード登録は保存されません）。`
+              : `定期ルールを登録し、${occ.length}件の予定を生成しました（デモ）。`);
           }
         }}>登録して36か月分を生成</button>
       </section>

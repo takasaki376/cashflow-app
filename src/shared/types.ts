@@ -73,3 +73,37 @@ export interface HolidayException {
   exceptionType: 'add_holiday' | 'make_business_day';
   name?: string;
 }
+
+export interface Card {
+  id: string;
+  name: string;
+  paymentAccountId: string;
+  closingDay: number; // 1-31, clamped to month end
+  paymentDay: number; // 1-31, clamped to month end
+  /** Months from the closing month to the payment month (1 = next month). */
+  paymentMonthOffset: number;
+  businessDayAdjustment: BusinessDayAdjustment;
+  /**
+   * 利用予定額 entered per card. This is the source of truth for cycle
+   * planning (copied to each cycle's planned_yen); the linked recurrence
+   * rule's amount is only the initial payment forecast and amount revisions
+   * of the rule do not overwrite it.
+   */
+  defaultPlannedYen: number;
+  /** Recurrence rule generating this card's payment rows, if linked. */
+  recurrenceRuleId?: string;
+  isActive: boolean;
+}
+
+export interface CardBillingCycle {
+  id: string;
+  cardId: string;
+  periodStart: ISODate;
+  periodEnd: ISODate; // closing date
+  paymentDate: ISODate; // business-day adjusted payment date
+  paymentNominalDate: ISODate; // nominal payment date (matches the rule row)
+  plannedYen: number; // 利用予定額 for this cycle
+  confirmedYen?: number;
+  status: 'open' | 'closed' | 'confirmed' | 'paid';
+  paymentTransactionId?: string;
+}

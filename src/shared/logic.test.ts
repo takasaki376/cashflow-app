@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries } from './balance';
 import { BusinessCalendar, equinoxDay, holidaySetForYear } from './holidays';
 import { generateOccurrences, isSameRecurrenceRule, planRegeneration, previewAmountRevision, previewTermination, reviseTransactionAmounts, terminateTransactions } from './recurrence';
-import { parseUsageText, previewBulkImport, summarizeCycle } from './card';
+import { cycleDatesFor, parseUsageText, paymentNominalDateFor, plannedYenForCycle, previewBulkImport, summarizeCycle } from './card';
 import type { Account, RecurrenceRule, Transaction } from './types';
 
 const account = (id: string, base = 500_000, min = 0): Account => ({
@@ -302,5 +302,39 @@ describe('termination (bulk delete of future rows)', () => {
       '2027-01-01',
     );
     expect(plan.recreate.map((t) => t.nominalDate)).toEqual(['2027-05-27']);
+  });
+});
+
+describe('card billing cycles (multiple cards, per-card planned amount)', () => {
+  it('computes usage period and nominal payment date from closing day and offset', () => {
+    const terms = { closingDay: 15, paymentDay: 27, paymentMonthOffset: 1 };
+    // Used after the closing day: belongs to the cycle closing next month.
+    expect(cycleDatesFor(terms, '2026-12-20')).toEqual({
+      periodStart: '2026-12-16', periodEnd: '2027-01-15', paymentNominalDate: '2027-02-27',
+    });
+    // Used on/before the closing day: closes this month, paid next month.
+    expect(cycleDatesFor(terms, '2026-12-15')).toEqual({
+      periodStart: '2026-11-16', periodEnd: '2026-12-15', paymentNominalDate: '2027-01-27',
+    });
+    // 翌々月払い (offset 2).
+    expect(cycleDatesFor({ ...terms, paymentMonthOffset: 2 }, '2026-12-10').paymentNominalDate)
+      .toBe('2027-02-27');
+    expect(paymentNominalDateFor(terms, '2026-12-15')).toBe('2027-01-27');
+  });
+  it('clamps closing and payment days to month end', () => {
+    const terms = { closingDay: 31, paymentDay: 31, paymentMonthOffset: 1 };
+    expect(cycleDatesFor(terms, '2027-02-10')).toEqual({
+      periodStart: '2027-02-01', periodEnd: '2027-02-28', paymentNominalDate: '2027-03-31',
+    });
+    expect(cycleDatesFor(terms, '2027-01-31').periodEnd).toBe('2027-01-31');
+    expect(cycleDatesFor(terms, '2027-03-01')).toEqual({
+      periodStart: '2027-03-01', periodEnd: '2027-03-31', paymentNominalDate: '2027-04-30',
+    });
+  });
+  it('planned amount comes from the card, not the recurrence rule amount', () => {
+    // 利用予定額 is entered per card; the rule amount is only the initial
+    // payment forecast, so a rule amount revision must not change it.
+    expect(plannedYenForCycle({ defaultPlannedYen: 80_000 })).toBe(80_000);
+    expect(plannedYenForCycle({ defaultPlannedYen: 150_000 })).toBe(150_000);
   });
 });

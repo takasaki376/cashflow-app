@@ -1,10 +1,12 @@
 import { Hono } from 'hono';
 import { all, first, newId, run, type Env } from './db';
 import {
-  BusinessCalendar, addDays, addMonths, balanceOn, findShortage, generateOccurrences,
-  holidaySetForYear, isSameRecurrenceRule, monthlySummaries, occurrenceToTransaction, planRegeneration,
+  BusinessCalendar, addDays, addMonths, amountForDate, balanceOn, cycleDatesFor, findShortage,
+  generateOccurrences, holidaySetForYear, isSameRecurrenceRule, monthlySummaries,
+  occurrenceToTransaction, paymentNominalDateFor, planRegeneration, plannedYenForCycle,
   previewAmountRevision, previewBulkImport, previewTermination, summarizeCycle, usageDedupeKey,
-  type Account, type CardUsageItem, type RecurrenceRule, type Transaction,
+  type Account, type Card, type CardBillingCycle, type CardUsageItem, type RecurrenceRule,
+  type Transaction,
 } from '../src/shared';
 
 const app = new Hono<{ Bindings: Env }>();
@@ -225,6 +227,11 @@ async function generateForRule(
     created++;
   }
   if (statements.length) await env.DB.batch(statements);
+  // If this rule generates a card's payment rows, regeneration replaced them
+  // with new ids at the rule amount: relink each open cycle to the new row
+  // and restore max(利用予定額, 記録済み). The card's planned amount itself
+  // is per-card input and is never overwritten by rule amount revisions.
+  await syncLinkedCardCycles(env, ruleId);
   return { created, protected: protect.length };
 }
 app.post('/api/recurrence-rules/:id/generate', async (c) => {
@@ -310,39 +317,34 @@ app.post('/api/recurrence-rules/:id/terminate', async (c) => {
 });
 
 // ---------- cards ----------
-app.get('/api/cards', async (c) => c.json(await all(c.env.DB, 'SELECT * FROM cards WHERE is_active=1')));
-app.post('/api/cards', async (c) => {
-  const b = await c.req.json<Row>();
-  const id = newId();
-  await run(c.env.DB,
-    `INSERT INTO cards (id,name,payment_account_id,closing_day,payment_day,payment_month_offset,
-      business_day_adjustment,default_planned_yen) VALUES (?,?,?,?,?,?,?,?)`,
-    id, b.name, b.paymentAccountId, b.closingDay, b.paymentDay, b.paymentMonthOffset ?? 1,
-    b.businessDayAdjustment ?? 'next', b.defaultPlannedYen ?? 0);
-  return c.json({ id }, 201);
+// Multiple cards, each optionally linked to the recurrence rule that
+// generates its payment rows. 利用予定額 is entered per card and kept in
+// cards.default_planned_yen (source of truth) and copied to each billing
+// cycle's planned_yen. The rule amount is only the initial payment
+// forecast; revising it does not overwrite the card's planned amount.
+const mapCard = (r: Row): Card => ({
+  id: String(r.id), name: String(r.name), paymentAccountId: String(r.payment_account_id),
+  closingDay: Number(r.closing_day), paymentDay: Number(r.payment_day),
+  paymentMonthOffset: Number(r.payment_month_offset),
+  businessDayAdjustment: r.business_day_adjustment as Card['businessDayAdjustment'],
+  defaultPlannedYen: Number(r.default_planned_yen),
+  recurrenceRuleId: (r.recurrence_rule_id as string) ?? undefined,
+  isActive: Number(r.is_active) === 1,
 });
-app.get('/api/card-cycles', async (c) => {
-  const cardId = c.req.query('cardId');
-  const rows = cardId
-    ? await all(c.env.DB, 'SELECT * FROM card_billing_cycles WHERE card_id=? ORDER BY payment_date', cardId)
-    : await all(c.env.DB, 'SELECT * FROM card_billing_cycles ORDER BY payment_date');
-  const out = [];
-  for (const r of rows) {
-    const items = await loadUsage(c.env, String(r.id));
-    out.push({ ...r, summary: summarizeCycle(Number(r.planned_yen), items) });
-  }
-  return c.json(out);
+const mapCycle = (r: Row, card: Card): CardBillingCycle => ({
+  id: String(r.id), cardId: String(r.card_id),
+  periodStart: String(r.period_start), periodEnd: String(r.period_end),
+  paymentDate: String(r.payment_date),
+  paymentNominalDate: paymentNominalDateFor(card, String(r.period_end)),
+  plannedYen: Number(r.planned_yen),
+  confirmedYen: r.confirmed_yen == null ? undefined : Number(r.confirmed_yen),
+  status: r.status as CardBillingCycle['status'],
+  paymentTransactionId: (r.payment_transaction_id as string) ?? undefined,
 });
-app.post('/api/card-cycles', async (c) => {
-  const b = await c.req.json<Row>();
-  const id = newId();
-  await run(c.env.DB,
-    `INSERT INTO card_billing_cycles (id,card_id,period_start,period_end,payment_date,planned_yen,status)
-     VALUES (?,?,?,?,?,?,?)`,
-    id, b.cardId, b.periodStart, b.periodEnd, b.paymentDate, b.plannedYen ?? 0, b.status ?? 'open');
-  await syncCyclePayment(c.env, id);
-  return c.json({ id }, 201);
-});
+async function loadCard(env: Env, id: string): Promise<Card | null> {
+  const r = await first(env.DB, 'SELECT * FROM cards WHERE id=?', id);
+  return r ? mapCard(r) : null;
+}
 async function loadUsage(env: Env, cycleId: string): Promise<CardUsageItem[]> {
   const rows = await all(env.DB,
     'SELECT * FROM card_usage_items WHERE cycle_id=? AND deleted_at IS NULL ORDER BY used_date', cycleId);
@@ -352,32 +354,210 @@ async function loadUsage(env: Env, cycleId: string): Promise<CardUsageItem[]> {
     note: (r.note as string) ?? undefined, source: r.source as CardUsageItem['source'],
   }));
 }
-app.get('/api/card-usage', async (c) => c.json(await loadUsage(c.env, c.req.query('cycleId') ?? '')));
-
-/** Keep the payment transaction in sync with max(planned, recorded). */
-async function syncCyclePayment(env: Env, cycleId: string): Promise<void> {
-  const cycle = await first(env.DB, 'SELECT * FROM card_billing_cycles WHERE id=?', cycleId);
-  if (!cycle) return;
-  const card = await first(env.DB, 'SELECT * FROM cards WHERE id=?', cycle.card_id);
-  if (!card) return;
-  const items = await loadUsage(env, cycleId);
-  const summary = summarizeCycle(Number(cycle.planned_yen), items);
-  const amount = cycle.confirmed_yen != null ? Number(cycle.confirmed_yen) : summary.paymentForecastYen;
-  const status = cycle.status === 'confirmed' || cycle.status === 'paid' ? 'confirmed' : 'forecast';
-  if (cycle.payment_transaction_id) {
-    await run(env.DB,
-      "UPDATE transactions SET amount_yen=?,scheduled_date=?,status=?,updated_at=datetime('now') WHERE id=?",
-      amount, cycle.payment_date, status, cycle.payment_transaction_id);
-  } else if (amount > 0) {
-    const txId = newId();
-    await insertTx(env, {
-      id: txId, kind: 'expense', scheduledDate: String(cycle.payment_date),
-      accountId: String(card.payment_account_id), amountYen: amount,
-      name: `${card.name} 支払い`, status: status as Transaction['status'], source: 'card_cycle',
-    });
-    await run(env.DB, 'UPDATE card_billing_cycles SET payment_transaction_id=? WHERE id=?', txId, cycleId);
-  }
+async function cycleResponse(env: Env, cycleId: string) {
+  const row = await first(env.DB, 'SELECT * FROM card_billing_cycles WHERE id=?', cycleId);
+  if (!row) return null;
+  const card = await loadCard(env, String(row.card_id));
+  if (!card) return null;
+  const cycle = mapCycle(row, card);
+  const usage = await loadUsage(env, cycleId);
+  return { card, cycle, usage, summary: summarizeCycle(cycle.plannedYen, usage) };
 }
+
+/** Get or create the billing cycle containing `date` for a card. */
+async function ensureCurrentCycle(env: Env, cardId: string, date = today()): Promise<string | null> {
+  const card = await loadCard(env, cardId);
+  if (!card) return null;
+  const dates = cycleDatesFor(card, date);
+  const existing = await first(env.DB,
+    'SELECT id FROM card_billing_cycles WHERE card_id=? AND period_end=?', cardId, dates.periodEnd);
+  let cycleId: string;
+  if (existing) {
+    cycleId = String(existing.id);
+  } else {
+    cycleId = newId();
+    const paymentDate = new BusinessCalendar().adjust(dates.paymentNominalDate, card.businessDayAdjustment);
+    await run(env.DB,
+      `INSERT INTO card_billing_cycles (id,card_id,period_start,period_end,payment_date,planned_yen,status)
+       VALUES (?,?,?,?,?,?,'open')`,
+      cycleId, cardId, dates.periodStart, dates.periodEnd, paymentDate, plannedYenForCycle(card));
+  }
+  await syncCyclePayment(env, cycleId);
+  return cycleId;
+}
+
+/**
+ * Keep the payment transaction at max(利用予定額, 記録済み利用額)
+ * (or the confirmed amount). When the card is linked to a recurrence rule,
+ * the payment row is the rule-generated row for the nominal payment date:
+ * it is linked and its amount updated, never duplicated. A standalone row
+ * is created only when no rule row exists (unlinked card, or the rule does
+ * not cover that month) and the rule was not terminated before that date.
+ */
+async function syncCyclePayment(env: Env, cycleId: string): Promise<void> {
+  const cycleRow = await first(env.DB, 'SELECT * FROM card_billing_cycles WHERE id=?', cycleId);
+  if (!cycleRow) return;
+  const card = await loadCard(env, String(cycleRow.card_id));
+  if (!card) return;
+  const cycle = mapCycle(cycleRow, card);
+  const items = await loadUsage(env, cycleId);
+  const summary = summarizeCycle(cycle.plannedYen, items);
+  const amount = cycle.confirmedYen != null ? cycle.confirmedYen : summary.paymentForecastYen;
+  const status = cycle.status === 'confirmed' || cycle.status === 'paid' ? 'confirmed' : 'forecast';
+
+  let txId = cycle.paymentTransactionId ?? null;
+  if (txId) {
+    const tx = await first(env.DB, 'SELECT id FROM transactions WHERE id=? AND deleted_at IS NULL', txId);
+    if (!tx) { // regenerated or deleted: relink below
+      txId = null;
+      await run(env.DB, 'UPDATE card_billing_cycles SET payment_transaction_id=NULL WHERE id=?', cycleId);
+    }
+  }
+  if (!txId && card.recurrenceRuleId) {
+    const ruleRow = await first(env.DB,
+      `SELECT id FROM transactions WHERE recurrence_rule_id=? AND nominal_date=?
+       AND deleted_at IS NULL ORDER BY created_at LIMIT 1`,
+      card.recurrenceRuleId, cycle.paymentNominalDate);
+    if (ruleRow) {
+      txId = String(ruleRow.id);
+      await run(env.DB, 'UPDATE card_billing_cycles SET payment_transaction_id=? WHERE id=?', txId, cycleId);
+    }
+  }
+  if (txId) {
+    const tx = await first(env.DB, 'SELECT recurrence_rule_id FROM transactions WHERE id=?', txId);
+    if (tx?.recurrence_rule_id) {
+      // Rule-generated row: update the amount only, keep its date/status.
+      await run(env.DB,
+        "UPDATE transactions SET amount_yen=?,updated_at=datetime('now') WHERE id=?", amount, txId);
+    } else {
+      await run(env.DB,
+        "UPDATE transactions SET amount_yen=?,scheduled_date=?,status=?,updated_at=datetime('now') WHERE id=?",
+        amount, cycle.paymentDate, status, txId);
+    }
+    return;
+  }
+  if (amount <= 0) return;
+  if (card.recurrenceRuleId) {
+    const rule = await loadRule(env, card.recurrenceRuleId);
+    // Terminated before this payment: do not resurrect a payment row.
+    if (rule?.endDate && rule.endDate < cycle.paymentNominalDate) return;
+  }
+  const newTxId = newId();
+  await insertTx(env, {
+    id: newTxId, kind: 'expense', scheduledDate: cycle.paymentDate,
+    nominalDate: cycle.paymentNominalDate,
+    accountId: card.paymentAccountId, amountYen: amount,
+    name: `${card.name} 支払い`, status: status as Transaction['status'], source: 'card_cycle',
+  });
+  await run(env.DB, 'UPDATE card_billing_cycles SET payment_transaction_id=? WHERE id=?', newTxId, cycleId);
+}
+
+/** Relink/resync open cycles of cards generated by a rule (after regeneration). */
+async function syncLinkedCardCycles(env: Env, ruleId: string): Promise<void> {
+  const cycles = await all(env.DB,
+    `SELECT c.id FROM card_billing_cycles c JOIN cards k ON k.id=c.card_id
+     WHERE k.recurrence_rule_id=? AND c.status IN ('open','closed')`, ruleId);
+  for (const c of cycles) await syncCyclePayment(env, String(c.id));
+}
+
+app.get('/api/cards', async (c) =>
+  c.json((await all(c.env.DB, 'SELECT * FROM cards WHERE is_active=1 ORDER BY created_at')).map(mapCard)));
+app.post('/api/cards', async (c) => {
+  const b = await c.req.json<Row>();
+  const recurrenceRuleId = typeof b.recurrenceRuleId === 'string' && b.recurrenceRuleId
+    ? b.recurrenceRuleId : null;
+  let rule: RecurrenceRule | null = null;
+  if (recurrenceRuleId) {
+    rule = await loadRule(c.env, recurrenceRuleId);
+    if (!rule) return c.json({ error: 'rule not found' }, 404);
+    const dup = await first(c.env.DB,
+      'SELECT id,name FROM cards WHERE recurrence_rule_id=? AND is_active=1', recurrenceRuleId);
+    if (dup) {
+      return c.json({ error: 'duplicate_card', existingId: String(dup.id),
+        message: `この定期ルールにはカード「${dup.name}」が登録済みです。同じデータのため、更新対象外として登録しませんでした。` }, 409);
+    }
+  }
+  const closingDay = Number(b.closingDay);
+  const paymentMonthOffset = b.paymentMonthOffset == null ? 1 : Number(b.paymentMonthOffset);
+  const defaultPlannedYen = b.defaultPlannedYen == null
+    ? (rule ? amountForDate(rule, today()) : 0) : Number(b.defaultPlannedYen);
+  if (!Number.isInteger(closingDay) || closingDay < 1 || closingDay > 31
+    || !Number.isInteger(paymentMonthOffset) || paymentMonthOffset < 0 || paymentMonthOffset > 3
+    || !Number.isInteger(defaultPlannedYen) || defaultPlannedYen < 0) {
+    return c.json({ error: 'closingDay (1-31), paymentMonthOffset (0-3) and non-negative integer defaultPlannedYen are required' }, 400);
+  }
+  const id = newId();
+  await run(c.env.DB,
+    `INSERT INTO cards (id,name,payment_account_id,closing_day,payment_day,payment_month_offset,
+      business_day_adjustment,default_planned_yen,recurrence_rule_id) VALUES (?,?,?,?,?,?,?,?,?)`,
+    id, b.name ?? rule?.name, b.paymentAccountId ?? rule?.accountId, closingDay,
+    b.paymentDay ?? rule?.dayOfMonth ?? 27, paymentMonthOffset,
+    b.businessDayAdjustment ?? rule?.businessDayAdjustment ?? 'next',
+    defaultPlannedYen, recurrenceRuleId);
+  const cycleId = await ensureCurrentCycle(c.env, id);
+  return c.json({ id, cycleId, card: await loadCard(c.env, id) }, 201);
+});
+/** Change a card's 利用予定額: updates the card and its current cycle. */
+app.put('/api/cards/:id/planned', async (c) => {
+  const b: { plannedYen?: unknown } = await c.req.json().catch(() => ({}));
+  const plannedYen = Number(b.plannedYen);
+  if (!Number.isInteger(plannedYen) || plannedYen < 0) {
+    return c.json({ error: 'non-negative integer plannedYen is required' }, 400);
+  }
+  const card = await loadCard(c.env, c.req.param('id'));
+  if (!card) return c.json({ error: 'card not found' }, 404);
+  await run(c.env.DB,
+    "UPDATE cards SET default_planned_yen=?,version=version+1,updated_at=datetime('now') WHERE id=?",
+    plannedYen, card.id);
+  const cycleId = await ensureCurrentCycle(c.env, card.id);
+  if (cycleId) {
+    await run(c.env.DB,
+      "UPDATE card_billing_cycles SET planned_yen=?,version=version+1,updated_at=datetime('now') WHERE id=?",
+      plannedYen, cycleId);
+    await syncCyclePayment(c.env, cycleId);
+  }
+  return c.json(await cycleResponse(c.env, cycleId ?? ''));
+});
+/** Current billing cycle of a card, created on first access. */
+app.post('/api/cards/:id/current-cycle', async (c) => {
+  const b: { date?: unknown } = await c.req.json().catch(() => ({}));
+  const date = typeof b.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.date) && addDays(b.date, 0) === b.date
+    ? b.date : today();
+  const cycleId = await ensureCurrentCycle(c.env, c.req.param('id'), date);
+  if (!cycleId) return c.json({ error: 'card not found' }, 404);
+  return c.json(await cycleResponse(c.env, cycleId));
+});
+app.get('/api/card-cycles', async (c) => {
+  const cardId = c.req.query('cardId');
+  const rows = cardId
+    ? await all(c.env.DB, 'SELECT * FROM card_billing_cycles WHERE card_id=? ORDER BY payment_date', cardId)
+    : await all(c.env.DB, 'SELECT * FROM card_billing_cycles ORDER BY payment_date');
+  const out = [];
+  for (const r of rows) {
+    const card = await loadCard(c.env, String(r.card_id));
+    if (!card) continue;
+    const cycle = mapCycle(r, card);
+    out.push({ ...cycle, summary: summarizeCycle(cycle.plannedYen, await loadUsage(c.env, cycle.id)) });
+  }
+  return c.json(out);
+});
+app.post('/api/card-cycles', async (c) => {
+  const b = await c.req.json<Row>();
+  const card = typeof b.cardId === 'string' ? await loadCard(c.env, b.cardId) : null;
+  if (!card) return c.json({ error: 'card not found' }, 404);
+  const id = newId();
+  const nominal = paymentNominalDateFor(card, String(b.periodEnd));
+  const paymentDate = typeof b.paymentDate === 'string' ? b.paymentDate
+    : new BusinessCalendar().adjust(nominal, card.businessDayAdjustment);
+  await run(c.env.DB,
+    `INSERT INTO card_billing_cycles (id,card_id,period_start,period_end,payment_date,planned_yen,status)
+     VALUES (?,?,?,?,?,?,?)`,
+    id, card.id, b.periodStart, b.periodEnd, paymentDate,
+    b.plannedYen ?? plannedYenForCycle(card), b.status ?? 'open');
+  await syncCyclePayment(c.env, id);
+  return c.json({ id }, 201);
+});
+app.get('/api/card-usage', async (c) => c.json(await loadUsage(c.env, c.req.query('cycleId') ?? '')));
 app.post('/api/card-usage', async (c) => {
   const b = await c.req.json<CardUsageItem & { cardId: string }>();
   const id = newId();

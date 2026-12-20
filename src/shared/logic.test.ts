@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries } from './balance';
 import { BusinessCalendar, equinoxDay, holidaySetForYear } from './holidays';
-import { generateOccurrences, planRegeneration } from './recurrence';
+import { generateOccurrences, planRegeneration, previewAmountRevision, reviseTransactionAmounts } from './recurrence';
 import { parseUsageText, previewBulkImport, summarizeCycle } from './card';
 import type { Account, RecurrenceRule, Transaction } from './types';
 
@@ -148,5 +148,74 @@ describe('card reconciliation', () => {
     const items = parseUsageText('2026-12-03\t店A\t50,000\n2026-12-08,店B,8420\nbad line', 'c1');
     expect(items.length).toBe(2);
     expect(items[0].amountYen).toBe(50_000);
+  });
+});
+
+describe('amount revision (bulk overwrite of future rows)', () => {
+  const rule: RecurrenceRule = {
+    id: 'salary', name: '給与', kind: 'income', accountId: 'a', intervalMonths: 1, dayOfMonth: 25,
+    startDate: '2026-12-25', businessDayAdjustment: 'previous', defaultStatus: 'forecast', isActive: true,
+    amounts: [{ effectiveFrom: '2026-12-01', amountYen: 300_000 }],
+  };
+  const row = (nominalDate: string, partial: Partial<Transaction> = {}): Transaction => tx({
+    id: `row-${nominalDate}`, kind: 'income', accountId: 'a', name: '給与',
+    nominalDate, scheduledDate: nominalDate, amountYen: 300_000, recurrenceRuleId: 'salary', ...partial,
+  });
+  const rows = [
+    row('2026-12-25'),                                   // past (before today and before effectiveFrom)
+    row('2027-05-25'),                                   // future, before effectiveFrom
+    row('2027-06-25'),                                   // first revised row
+    row('2027-07-25', { isOverridden: true }),           // protected: override
+    row('2027-08-25', { status: 'actual' }),             // protected: actual
+    row('2027-09-25', { status: 'confirmed' }),          // protected: confirmed
+    row('2027-10-25'),                                   // revised
+    row('2027-11-25', { amountYen: 320_000 }),           // already the new amount
+  ];
+
+  it('previews only rows on/after effectiveFrom and protects past/actual/confirmed/overridden', () => {
+    const preview = previewAmountRevision(rule, rows, '2027-06-01', 320_000, '2027-01-01');
+    expect(preview.changes.map((c) => c.nominalDate)).toEqual(['2027-06-25', '2027-10-25']);
+    expect(preview.changes[0]).toMatchObject({ oldAmountYen: 300_000, newAmountYen: 320_000 });
+    expect(preview.changedCount).toBe(2);
+    expect(preview.protectedCount).toBe(3);
+    expect(preview.protectedBreakdown).toEqual({ past: 0, actual: 1, confirmed: 1, overridden: 1 });
+    expect(preview.unchangedCount).toBe(1);
+  });
+
+  it('counts past rows as protected when effectiveFrom is in the past', () => {
+    const preview = previewAmountRevision(rule, rows, '2026-12-01', 320_000, '2027-01-01');
+    expect(preview.protectedBreakdown.past).toBe(1);
+    expect(preview.changes.map((c) => c.nominalDate)).toContain('2027-05-25');
+  });
+
+  it('keeps later amount entries winning over an earlier revision', () => {
+    const withLater: RecurrenceRule = {
+      ...rule,
+      amounts: [...rule.amounts, { effectiveFrom: '2027-10-01', amountYen: 330_000 }],
+    };
+    const laterRows = [row('2027-06-25'), row('2027-10-25', { amountYen: 330_000 })];
+    const preview = previewAmountRevision(withLater, laterRows, '2027-06-01', 320_000, '2027-01-01');
+    expect(preview.changes.map((c) => c.nominalDate)).toEqual(['2027-06-25']);
+    expect(preview.unchangedCount).toBe(1);
+  });
+
+  it('planRegeneration with fromDate leaves earlier future rows untouched', () => {
+    const plan = planRegeneration(rows, '2027-01-01', '2027-06-01');
+    expect(plan.recreate.map((t) => t.nominalDate)).toEqual(['2027-06-25', '2027-10-25', '2027-11-25']);
+    expect(plan.protect.map((t) => t.nominalDate)).toContain('2027-05-25');
+  });
+
+  it('reviseTransactionAmounts overwrites only unprotected rows on/after effectiveFrom', () => {
+    const result = reviseTransactionAmounts(rows, 'salary', '2027-06-01', 320_000, '2027-01-01');
+    const byDate = new Map(result.transactions.map((t) => [t.nominalDate, t.amountYen]));
+    expect(byDate.get('2026-12-25')).toBe(300_000);
+    expect(byDate.get('2027-05-25')).toBe(300_000);
+    expect(byDate.get('2027-06-25')).toBe(320_000);
+    expect(byDate.get('2027-07-25')).toBe(300_000);
+    expect(byDate.get('2027-08-25')).toBe(300_000);
+    expect(byDate.get('2027-09-25')).toBe(300_000);
+    expect(byDate.get('2027-10-25')).toBe(320_000);
+    expect(result.changedCount).toBe(2);
+    expect(result.protectedCount).toBe(3);
   });
 });

@@ -2,8 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   addMonths, addMonthsToYm, balanceOn, dailyBalances, expandMovements, findShortage,
   generateOccurrences, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
-  previewBulkImport, summarizeCycle,
-  type Account, type CardUsageItem, type Transaction,
+  previewAmountRevision, previewBulkImport, reviseTransactionAmounts, summarizeCycle,
+  type Account, type AmountRevisionPreview, type CardUsageItem, type RecurrenceRule, type Transaction,
 } from './shared';
 import { demoAccounts, demoCard, demoNotifications, demoReferenceItems, demoTransactions, demoUsage, type DemoNotification } from './demoData';
 import { apiGet, apiSend } from './api';
@@ -164,8 +164,13 @@ export default function App() {
         {view === 'transfer' && <TransferForm accounts={accounts} txs={txs} onSubmit={addTransaction} />}
         {view === 'entry' && <EntryForm accounts={accounts} onSubmit={addTransaction} />}
         {view === 'rules' && (
-          <RuleForm accounts={accounts} demoMode={demoMode} notify={setMessage}
-            onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])} />
+          <>
+            <RuleForm accounts={accounts} demoMode={demoMode} notify={setMessage}
+              onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])} />
+            <AmountRevision txs={txs} demoMode={demoMode} notify={setMessage}
+              onReplaceTxs={setTxs}
+              onReload={async () => setTxs(await apiGet<Transaction[]>('/api/transactions'))} />
+          </>
         )}
         {view === 'reference' && (
           <>
@@ -450,5 +455,100 @@ function RuleForm({ accounts, demoMode, notify, onGenerated }: {
         }}>登録して36か月分を生成</button>
       </section>
     </>
+  );
+}
+
+const PROTECTION_LABELS = { past: '過去', actual: '実績', confirmed: '確定', overridden: '個別上書き' } as const;
+
+function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
+  txs: Transaction[]; demoMode: boolean; notify: (m: string) => void;
+  onReplaceTxs: (rows: Transaction[]) => void; onReload: () => Promise<void>;
+}) {
+  const demoRules = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const t of txs) if (t.recurrenceRuleId) map.set(t.recurrenceRuleId, t.name);
+    return [...map].map(([id, name]) => ({ id, name }));
+  }, [txs]);
+  const [apiRules, setApiRules] = useState<{ id: string; name: string }[]>([]);
+  const loadRules = async () => {
+    try {
+      const rules = await apiGet<RecurrenceRule[]>('/api/recurrence-rules');
+      setApiRules(rules.map((r) => ({ id: r.id, name: r.name })));
+    } catch { /* keep current list */ }
+  };
+  useEffect(() => { if (!demoMode) void loadRules(); }, [demoMode]);
+  const rules = demoMode ? demoRules : apiRules;
+  const [ruleId, setRuleId] = useState('');
+  const selectedRuleId = rules.some((r) => r.id === ruleId) ? ruleId : (rules[0]?.id ?? '');
+  const [effectiveFrom, setEffectiveFrom] = useState(addMonths(todayIso(), 6));
+  const [amount, setAmount] = useState('');
+  const [preview, setPreview] = useState<AmountRevisionPreview | null>(null);
+  const amountYen = Number(amount);
+  const valid = Boolean(selectedRuleId) && /^\d{4}-\d{2}-\d{2}$/.test(effectiveFrom)
+    && Number.isInteger(amountYen) && amountYen >= 1;
+
+  function demoPreview(): AmountRevisionPreview {
+    const pseudoRule: RecurrenceRule = {
+      id: selectedRuleId, name: '', kind: 'expense', intervalMonths: 1, dayOfMonth: 1,
+      startDate: effectiveFrom, businessDayAdjustment: 'none', defaultStatus: 'forecast',
+      isActive: true, amounts: [],
+    };
+    return previewAmountRevision(pseudoRule, txs, effectiveFrom, amountYen, todayIso());
+  }
+
+  return (
+    <section className="card narrow">
+      <h2>金額改定（未来分を一括上書き）</h2>
+      <p className="sub">
+        給与の評価改定や住宅ローンの金利変更など、適用開始日以降に生成済みの予定を新しい金額で一括上書きします。
+        過去分・実績・確定・個別上書きした回は変更されません。
+      </p>
+      <div className="field"><label>対象ルール</label>
+        <select value={selectedRuleId} onChange={(e) => { setRuleId(e.target.value); setPreview(null); }}>
+          {rules.length === 0 && <option value="">（ルールがありません）</option>}
+          {rules.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+        </select></div>
+      {!demoMode && <button className="btn ghost" onClick={() => void loadRules()}>ルール一覧を再読み込み</button>}
+      <div className="field"><label>適用開始日（この日以降の名目日が対象）</label>
+        <input type="date" value={effectiveFrom} onChange={(e) => { setEffectiveFrom(e.target.value); setPreview(null); }} /></div>
+      <div className="field"><label>新しい金額</label>
+        <input inputMode="numeric" value={amount} onChange={(e) => { setAmount(e.target.value); setPreview(null); }} placeholder="例：320000" /></div>
+      <button className="btn ghost" disabled={!valid} onClick={async () => {
+        if (demoMode) { setPreview(demoPreview()); return; }
+        setPreview(await apiSend<AmountRevisionPreview>(
+          `/api/recurrence-rules/${selectedRuleId}/amounts/preview`, 'POST', { effectiveFrom, amountYen }));
+      }}>プレビュー</button>
+      {preview && (
+        <div>
+          <div className="row"><span>金額が変わる予定</span><b>{preview.changedCount}件</b></div>
+          <div className="row"><span>保護されて変わらない予定</span><b>{preview.protectedCount}件</b></div>
+          <p className="sub">
+            内訳：{Object.entries(preview.protectedBreakdown)
+              .map(([k, n]) => `${PROTECTION_LABELS[k as keyof typeof PROTECTION_LABELS]} ${n}件`).join(' / ')}
+            {preview.unchangedCount > 0 ? ` / 同額のため変更なし ${preview.unchangedCount}件` : ''}
+          </p>
+          {preview.changes.slice(0, 5).map((ch) => (
+            <div key={ch.transactionId} className="row stack-mobile">
+              <span>{ch.nominalDate}</span>
+              <b className="amt">{yen(ch.oldAmountYen)} → {yen(ch.newAmountYen)}</b>
+            </div>
+          ))}
+          {preview.changes.length > 5 && <p className="sub">ほか {preview.changes.length - 5}件</p>}
+          <button className="btn wide" disabled={preview.changedCount === 0} onClick={async () => {
+            if (demoMode) {
+              const result = reviseTransactionAmounts(txs, selectedRuleId, effectiveFrom, amountYen, todayIso());
+              onReplaceTxs(result.transactions);
+              notify(`金額改定を適用しました（デモ）：${result.changedCount}件を上書き、${result.protectedCount}件は保護されました。`);
+            } else {
+              const result = await apiSend<AmountRevisionPreview & { created: number }>(
+                `/api/recurrence-rules/${selectedRuleId}/amounts`, 'POST', { effectiveFrom, amountYen });
+              await onReload();
+              notify(`金額改定を適用しました：${result.changedCount}件を上書き、${result.protectedCount}件は保護されました。`);
+            }
+            setPreview(null);
+          }}>この内容で適用する</button>
+        </div>
+      )}
+    </section>
   );
 }

@@ -70,12 +70,119 @@ export function occurrenceToTransaction(rule: RecurrenceRule, occ: GeneratedOccu
  * Regeneration plan after a rule change: rows that may be recreated vs.
  * protected rows (actualized or individually overridden) that must not change.
  */
-export function planRegeneration(existing: Transaction[], today: ISODate): { recreate: Transaction[]; protect: Transaction[] } {
+export function planRegeneration(
+  existing: Transaction[],
+  today: ISODate,
+  fromDate?: ISODate,
+): { recreate: Transaction[]; protect: Transaction[] } {
   const recreate: Transaction[] = [];
   const protect: Transaction[] = [];
   for (const t of existing) {
-    const protectedRow = t.isOverridden || t.status === 'actual' || t.status === 'confirmed' || (t.nominalDate ?? t.scheduledDate) < today;
+    const nominalDate = t.nominalDate ?? t.scheduledDate;
+    // Rows before fromDate are out of scope for this regeneration entirely.
+    const protectedRow = (fromDate !== undefined && nominalDate < fromDate)
+      || t.isOverridden || t.status === 'actual' || t.status === 'confirmed' || nominalDate < today;
     (protectedRow ? protect : recreate).push(t);
   }
   return { recreate, protect };
+}
+
+export type ProtectionReason = 'past' | 'actual' | 'confirmed' | 'overridden';
+
+/** Why a materialized row must not be recreated, or null if it may be. */
+export function protectionReason(t: Transaction, today: ISODate): ProtectionReason | null {
+  if ((t.nominalDate ?? t.scheduledDate) < today) return 'past';
+  if (t.status === 'actual') return 'actual';
+  if (t.status === 'confirmed') return 'confirmed';
+  if (t.isOverridden) return 'overridden';
+  return null;
+}
+
+export interface AmountRevisionChange {
+  transactionId: string;
+  nominalDate: ISODate;
+  scheduledDate: ISODate;
+  oldAmountYen: number;
+  newAmountYen: number;
+}
+
+export interface AmountRevisionPreview {
+  effectiveFrom: ISODate;
+  amountYen: number;
+  changes: AmountRevisionChange[];
+  changedCount: number;
+  protectedCount: number;
+  protectedBreakdown: Record<ProtectionReason, number>;
+  unchangedCount: number;
+}
+
+/** Rule with an amount entry inserted/replaced at effectiveFrom (in memory only). */
+export function ruleWithAmount(rule: RecurrenceRule, effectiveFrom: ISODate, amountYen: number): RecurrenceRule {
+  const amounts = rule.amounts.filter((a) => a.effectiveFrom !== effectiveFrom);
+  amounts.push({ effectiveFrom, amountYen });
+  return { ...rule, amounts };
+}
+
+/**
+ * Preview an amount revision: rows whose nominal date is on/after
+ * effectiveFrom get the revised amount (later amount entries still win),
+ * except protected rows (past / actual / confirmed / individually
+ * overridden), which never change. Rows before effectiveFrom are untouched
+ * and not counted.
+ */
+export function previewAmountRevision(
+  rule: RecurrenceRule,
+  existing: Transaction[],
+  effectiveFrom: ISODate,
+  amountYen: number,
+  today: ISODate,
+): AmountRevisionPreview {
+  const revised = ruleWithAmount(rule, effectiveFrom, amountYen);
+  const changes: AmountRevisionChange[] = [];
+  const protectedBreakdown: Record<ProtectionReason, number> = { past: 0, actual: 0, confirmed: 0, overridden: 0 };
+  let unchangedCount = 0;
+  const rows = existing
+    .filter((t) => t.recurrenceRuleId === rule.id && !t.deletedAt)
+    .sort((a, b) => (a.nominalDate ?? a.scheduledDate).localeCompare(b.nominalDate ?? b.scheduledDate));
+  for (const t of rows) {
+    const nominalDate = t.nominalDate ?? t.scheduledDate;
+    if (nominalDate < effectiveFrom) continue;
+    const reason = protectionReason(t, today);
+    if (reason) { protectedBreakdown[reason]++; continue; }
+    const newAmountYen = amountForDate(revised, nominalDate);
+    if (newAmountYen === t.amountYen) { unchangedCount++; continue; }
+    changes.push({
+      transactionId: t.id, nominalDate, scheduledDate: t.scheduledDate,
+      oldAmountYen: t.amountYen, newAmountYen,
+    });
+  }
+  const protectedCount = Object.values(protectedBreakdown).reduce((s, n) => s + n, 0);
+  return { effectiveFrom, amountYen, changes, changedCount: changes.length, protectedCount, protectedBreakdown, unchangedCount };
+}
+
+/**
+ * Apply an amount revision directly to materialized rows (demo mode, where
+ * there is no rule amount history): unprotected rows of the rule on/after
+ * effectiveFrom are overwritten with the new amount.
+ */
+export function reviseTransactionAmounts(
+  transactions: Transaction[],
+  ruleId: string,
+  effectiveFrom: ISODate,
+  amountYen: number,
+  today: ISODate,
+): { transactions: Transaction[]; changedCount: number; protectedCount: number; protectedBreakdown: Record<ProtectionReason, number> } {
+  const protectedBreakdown: Record<ProtectionReason, number> = { past: 0, actual: 0, confirmed: 0, overridden: 0 };
+  let changedCount = 0;
+  const next = transactions.map((t) => {
+    if (t.recurrenceRuleId !== ruleId || t.deletedAt) return t;
+    if ((t.nominalDate ?? t.scheduledDate) < effectiveFrom) return t;
+    const reason = protectionReason(t, today);
+    if (reason) { protectedBreakdown[reason]++; return t; }
+    if (t.amountYen === amountYen) return t;
+    changedCount++;
+    return { ...t, amountYen };
+  });
+  const protectedCount = Object.values(protectedBreakdown).reduce((s, n) => s + n, 0);
+  return { transactions: next, changedCount, protectedCount, protectedBreakdown };
 }

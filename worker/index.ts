@@ -3,7 +3,7 @@ import { all, first, newId, run, type Env } from './db';
 import {
   BusinessCalendar, addMonths, balanceOn, findShortage, generateOccurrences,
   holidaySetForYear, monthlySummaries, occurrenceToTransaction, planRegeneration,
-  previewBulkImport, summarizeCycle, usageDedupeKey,
+  previewAmountRevision, previewBulkImport, summarizeCycle, usageDedupeKey,
   type Account, type CardUsageItem, type RecurrenceRule, type Transaction,
 } from '../src/shared';
 
@@ -179,19 +179,24 @@ app.post('/api/recurrence-rules', async (c) => {
 });
 
 /** Materialize occurrences up to the horizon; protected rows are kept as-is. */
-async function generateForRule(env: Env, ruleId: string, horizonMonths = 36): Promise<{ created: number; protected: number }> {
+async function generateForRule(
+  env: Env, ruleId: string, horizonMonths = 36, fromDate?: string,
+): Promise<{ created: number; protected: number }> {
   const rule = await loadRule(env, ruleId);
   if (!rule) return { created: 0, protected: 0 };
   const horizon = addMonths(today(), horizonMonths);
   const occurrences = generateOccurrences(rule, horizon, new BusinessCalendar());
   const existing = (await all(env.DB,
     'SELECT * FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NULL', ruleId)).map(mapTx);
-  const { recreate, protect } = planRegeneration(existing, today());
+  // With fromDate, only rows whose nominal date is on/after it are recreated;
+  // earlier rows (even future ones) are left completely untouched.
+  const { recreate, protect } = planRegeneration(existing, today(), fromDate);
   const protectedIndexes = new Set(protect.map((t) => t.occurrenceIndex));
   const statements = recreate.map((t) =>
     env.DB.prepare("UPDATE transactions SET deleted_at=datetime('now') WHERE id=?").bind(t.id));
   let created = 0;
   for (const occ of occurrences) {
+    if (fromDate && occ.nominalDate < fromDate) continue;
     if (protectedIndexes.has(occ.occurrenceIndex)) continue;
     const t = occurrenceToTransaction(rule, occ, newId());
     statements.push(env.DB.prepare(
@@ -208,6 +213,42 @@ async function generateForRule(env: Env, ruleId: string, horizonMonths = 36): Pr
 app.post('/api/recurrence-rules/:id/generate', async (c) => {
   const b: { horizonMonths?: number } = await c.req.json().catch(() => ({}));
   return c.json(await generateForRule(c.env, c.req.param('id'), b.horizonMonths ?? 36));
+});
+
+// Amount revision: overwrite already-materialized future rows from a date
+// (e.g. salary re-evaluation, mortgage rate change). Past / actual /
+// confirmed / individually overridden rows are never changed.
+function parseAmountRevision(b: { effectiveFrom?: unknown; amountYen?: unknown }):
+  { effectiveFrom: string; amountYen: number } | null {
+  const effectiveFrom = typeof b.effectiveFrom === 'string' ? b.effectiveFrom : '';
+  const amountYen = Number(b.amountYen);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(effectiveFrom)) return null;
+  if (!Number.isInteger(amountYen) || amountYen < 1) return null;
+  return { effectiveFrom, amountYen };
+}
+app.post('/api/recurrence-rules/:id/amounts/preview', async (c) => {
+  const parsed = parseAmountRevision(await c.req.json().catch(() => ({})));
+  if (!parsed) return c.json({ error: 'effectiveFrom (YYYY-MM-DD) and positive integer amountYen are required' }, 400);
+  const rule = await loadRule(c.env, c.req.param('id'));
+  if (!rule) return c.json({ error: 'rule not found' }, 404);
+  const existing = (await all(c.env.DB,
+    'SELECT * FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NULL', rule.id)).map(mapTx);
+  return c.json(previewAmountRevision(rule, existing, parsed.effectiveFrom, parsed.amountYen, today()));
+});
+app.post('/api/recurrence-rules/:id/amounts', async (c) => {
+  const parsed = parseAmountRevision(await c.req.json().catch(() => ({})));
+  if (!parsed) return c.json({ error: 'effectiveFrom (YYYY-MM-DD) and positive integer amountYen are required' }, 400);
+  const rule = await loadRule(c.env, c.req.param('id'));
+  if (!rule) return c.json({ error: 'rule not found' }, 404);
+  const existing = (await all(c.env.DB,
+    'SELECT * FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NULL', rule.id)).map(mapTx);
+  const preview = previewAmountRevision(rule, existing, parsed.effectiveFrom, parsed.amountYen, today());
+  await run(c.env.DB,
+    `INSERT INTO recurrence_rule_amounts (id,rule_id,effective_from,amount_yen) VALUES (?,?,?,?)
+     ON CONFLICT (rule_id, effective_from) DO UPDATE SET amount_yen=excluded.amount_yen`,
+    newId(), rule.id, parsed.effectiveFrom, parsed.amountYen);
+  const generated = await generateForRule(c.env, rule.id, 36, parsed.effectiveFrom);
+  return c.json({ ...preview, created: generated.created });
 });
 
 // ---------- cards ----------

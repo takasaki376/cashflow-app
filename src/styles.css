@@ -74,3 +74,6 @@ th { color: #77817a; font-weight: 600; }
   .bottomnav button { border: 0; background: none; font-size: 11px; color: #77817a; padding: 6px 0; cursor: pointer; }
   .bottomnav button.on { color: #315c4d; font-weight: 700; }
 }
+
+.field label.check-row { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.field input[type="checkbox"] { width: auto; padding: 0; margin: 0; flex: none; }

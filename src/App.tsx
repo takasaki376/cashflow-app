@@ -684,7 +684,7 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
             {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
           </select></div>
         {kind === 'expense' && (
-          <div className="field"><label>
+          <div className="field"><label className="check-row">
             <input type="checkbox" checked={isCard} onChange={(e) => setIsCard(e.target.checked)} />
             {' '}クレジットカード支払い
           </label></div>

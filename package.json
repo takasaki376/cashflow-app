@@ -12,7 +12,7 @@
     "test:watch": "vitest",
     "db:migrate:local": "wrangler d1 migrations apply cashflow-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply cashflow-db --remote",
-    "deploy": "npm run build && wrangler deploy"
+    "deploy": "bun run build && wrangler deploy"
   },
   "dependencies": {
     "hono": "^4.6.0",
@@ -28,5 +28,6 @@
     "vitest": "^2.1.0",
     "wrangler": "^3.90.0"
   },
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "packageManager": "bun@1.4.4"
 }

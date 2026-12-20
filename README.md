@@ -18,21 +18,22 @@
 ## ローカル開発
 
 ```bash
-npm install
-npm test          # Vitest（残高計算・営業日・定期生成・カード消込）
-npm run typecheck
-npm run build
-npm run dev       # Vite dev server（/api は localhost:8787 へプロキシ）
+mise install   # mise.toml の bun を導入（mise利用時）
+bun install
+bun run test          # Vitest（残高計算・営業日・定期生成・カード消込）
+bun run typecheck
+bun run build
+bun run dev       # Vite dev server（/api は localhost:8787 へプロキシ）
 ```
 
 APIをローカルで動かす場合:
 
 ```bash
-npx wrangler d1 create cashflow-db   # 初回のみ。database_id を wrangler.toml に反映
-npm run db:migrate:local
+bunx wrangler d1 create cashflow-db   # 初回のみ。database_id を wrangler.toml に反映
+bun run db:migrate:local
 # 任意: 架空のデモデータを入れる
-npx wrangler d1 execute cashflow-db --local --file=db/seed-demo.sql
-npm run dev:worker                   # wrangler dev（別ターミナルで npm run dev）
+bunx wrangler d1 execute cashflow-db --local --file=db/seed-demo.sql
+bun run dev:worker                   # wrangler dev（別ターミナルで bun run dev）
 ```
 
 APIに接続できない場合、画面は仮データのデモモードで表示され、その旨が画面上部に出ます。
@@ -46,14 +47,14 @@ APIに接続できない場合、画面は仮データのデモモードで表�
 1. 独自ドメインをCloudflareに追加する
 2. D1データベースを作成し、`wrangler.toml` の `database_id` を置き換える
    ```bash
-   npx wrangler d1 create cashflow-db
-   npm run db:migrate:remote
+   bunx wrangler d1 create cashflow-db
+   bun run db:migrate:remote
    ```
 3. `wrangler.toml` の `ALLOWED_EMAIL` を本人のメールアドレスに変更する
 4. カスタムドメインの `[[routes]]` を有効化する（`wrangler.toml` 内のコメント参照）
 5. デプロイする
    ```bash
-   npm run deploy   # npm run build && wrangler deploy
+   bun run deploy   # bun run build && wrangler deploy
    ```
 6. Cloudflare Zero Trust で、アプリのドメインに対して Access アプリケーションを作成し、
    本人のメールアドレスだけを許可するポリシーを付ける

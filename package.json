@@ -11,8 +11,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "db:migrate:local": "wrangler d1 migrations apply cashflow-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply cashflow-db --remote",
-    "deploy": "bun run build && wrangler deploy"
+    "db:migrate:remote": "wrangler d1 migrations apply cashflow-db --remote --config wrangler.production.toml",
+    "deploy": "bun run build && wrangler deploy --config wrangler.production.toml"
   },
   "dependencies": {
     "hono": "^4.6.0",

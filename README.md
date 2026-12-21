@@ -58,22 +58,33 @@ APIに接続できない場合、画面は仮データのデモモードで表�
 
 ## Cloudflareへのデプロイ
 
+実値（メールアドレス・AUD・database_id・ドメイン名）は、Git管理外の
+`wrangler.production.toml` にだけ書きます。追跡対象の `wrangler.toml` は
+プレースホルダのままにしてください（Publicリポジトリのため）。
+
 1. 独自ドメインをCloudflareに追加する
-2. D1データベースを作成し、`wrangler.toml` の `database_id` を置き換える
+2. 本番用設定ファイルを用意する
+   ```bash
+   cp wrangler.production.toml.example wrangler.production.toml
+   ```
+   以後の実値はすべてこのファイルに書きます。`.gitignore` 済みなので、
+   誤ってコミットされることはありません。
+3. D1データベースを作成し、`wrangler.production.toml` の `database_id` を置き換える
    ```bash
    bunx wrangler d1 create cashflow-db
    bun run db:migrate:remote
    ```
-3. `wrangler.toml` の `ALLOWED_EMAIL` を本人のメールアドレスに変更する
-4. カスタムドメインの `[[routes]]` を有効化する（`wrangler.toml` 内のコメント参照）。
-   `workers_dev = false` のままにすること（workers.devのURLはAccessを通らないため無効化しています）
+4. `wrangler.production.toml` の `ALLOWED_EMAIL` を本人のメールアドレスに変更し、
+   `[[routes]]` の `pattern` を使うサブドメインに変更する。
+   `workers_dev = false` のままにすること（workers.devのURLはAccessを通らないため無効化しています）。
+   サブドメインのDNSレコードはデプロイ時に自動作成されるので、手で追加しないでください。
 5. デプロイする
    ```bash
-   bun run deploy   # bun run build && wrangler deploy
+   bun run deploy   # bun run build && wrangler deploy --config wrangler.production.toml
    ```
 6. Cloudflare Zero Trust で、アプリのドメインに対して Access アプリケーションを作成し、
    本人のメールアドレスだけを許可するポリシーを付ける
-7. Accessアプリ作成後、`wrangler.toml` に次の2つを設定して再デプロイする
+7. Accessアプリ作成後、`wrangler.production.toml` に次の2つを設定して再デプロイする
    - `ACCESS_TEAM_DOMAIN`: Zero Trustのチーム名から作る `<チーム名>.cloudflareaccess.com`
    - `ACCESS_AUD`: Zero Trust > Access > アプリケーション > 対象アプリ > 設定にある
      Application Audience (AUD) Tag
@@ -89,11 +100,12 @@ JWT（`Cf-Access-Jwt-Assertion` ヘッダ、無ければ `CF_Authorization` ク�
 実データは見えません。実値（メールアドレス・AUD・database_id・ドメイン名）は
 Publicリポジトリにコミットしないでください。
 
-Cron（毎日22:00 UTC）は `wrangler.toml` の `[triggers]` で設定済みです。
+Cron（毎日22:00 UTC）は設定ファイルの `[triggers]` で設定済みです
+（デプロイ時は `wrangler.production.toml` 側が使われます）。
 定期予定を36か月先まで補充し、最低残高を下回る見込みが新たに発生・悪化したときだけ通知レコードを作ります。
 Web Pushの送信は未実装です（`push_subscriptions` テーブルと通知一覧画面は用意済み）。
 
-R2バックアップは雛形のみです。有効化する場合は `wrangler.toml` の `[[r2_buckets]]` の
+R2バックアップは雛形のみです。有効化する場合は `wrangler.production.toml` の `[[r2_buckets]]` の
 コメントを外し、バケットを**非公開**のままにしてください。エクスポートには残高情報が含まれます。
 
 ## 初期データの投入方法

@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { all, first, newId, run, type Env } from './db';
+import { accessConfigFromEnv, extractAccessToken, verifyAccessJwt } from './access';
 import {
   BusinessCalendar, JAPAN_HOLIDAY_RULES, addDays, addMonths, amountForDate, balanceOn,
   cycleDatesFor, findShortage, holidayListForYear, validateHolidayException,
@@ -15,16 +16,26 @@ import {
 const app = new Hono<{ Bindings: Env }>();
 
 /**
- * Auth: Cloudflare Access in front of the Worker injects
- * `Cf-Access-Authenticated-User-Email`. In production we require it to match
- * ALLOWED_EMAIL. Local development (ENVIRONMENT != "production") bypasses the
- * check so `wrangler dev` / Vite proxy works without Access.
+ * Auth: in production every /api/* request must carry a valid Cloudflare
+ * Access JWT (`Cf-Access-Jwt-Assertion` header or `CF_Authorization`
+ * cookie). The signature, issuer, audience, expiry and email claim are
+ * verified (see worker/access.ts); the plain
+ * `Cf-Access-Authenticated-User-Email` header is never trusted on its own,
+ * because it can be forged on routes that bypass Access (e.g. workers.dev).
+ * If ACCESS_TEAM_DOMAIN / ACCESS_AUD / ALLOWED_EMAIL are unset or still
+ * placeholders, production fails closed with 401 for all API requests.
+ * Local development (ENVIRONMENT != "production") bypasses the check so
+ * `wrangler dev` / Vite proxy works without Access.
  * NEVER deploy with ENVIRONMENT != "production".
  */
 app.use('/api/*', async (c, next) => {
   if (c.env.ENVIRONMENT === 'production') {
-    const email = c.req.header('Cf-Access-Authenticated-User-Email');
-    if (!email || !c.env.ALLOWED_EMAIL || email.toLowerCase() !== c.env.ALLOWED_EMAIL.toLowerCase()) {
+    const config = accessConfigFromEnv(c.env);
+    const token = extractAccessToken(
+      c.req.header('Cf-Access-Jwt-Assertion'),
+      c.req.header('Cookie'),
+    );
+    if (!config || !token || !(await verifyAccessJwt(token, config))) {
       return c.json({ error: 'unauthorized' }, 401);
     }
   }

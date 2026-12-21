@@ -1,6 +1,9 @@
 name = "cashflow-app"
 main = "worker/index.ts"
 compatibility_date = "2024-11-01"
+# Do not expose the workers.dev URL: it bypasses Cloudflare Access.
+# The app is reached only through the custom domain below.
+workers_dev = false
 
 # Serve the built SPA (run `bun run build` first). API routes under /api/*
 # are handled by the Worker; everything else falls back to the SPA.
@@ -10,10 +13,21 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 
 [vars]
-# IMPORTANT: keep "production" for any deployed environment. The API
-# requires a Cloudflare Access identity header when ENVIRONMENT=production.
+# IMPORTANT: keep "production" for any deployed environment. In production
+# the API verifies the Cloudflare Access JWT (signature, issuer, audience,
+# expiry, email) on every request. If any of the three values below is unset
+# or left as a placeholder, ALL API requests return 401 (fail closed).
+# Replace them with real values locally only: do NOT commit real values to
+# this public repository.
 ENVIRONMENT = "production"
+# The only email allowed to use the app (the Access policy email).
 ALLOWED_EMAIL = "you@example.com"
+# Zero Trust team domain: "<team name>.cloudflareaccess.com".
+# The team name is shown in the Zero Trust dashboard URL / settings.
+ACCESS_TEAM_DOMAIN = "yourteam.cloudflareaccess.com"
+# Application Audience (AUD) Tag of the Access application:
+# Zero Trust > Access > Applications > (this app) > Settings.
+ACCESS_AUD = "REPLACE_WITH_ACCESS_AUD_TAG"
 
 [[d1_databases]]
 binding = "DB"

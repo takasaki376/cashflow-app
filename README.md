@@ -65,14 +65,29 @@ APIに接続できない場合、画面は仮データのデモモードで表�
    bun run db:migrate:remote
    ```
 3. `wrangler.toml` の `ALLOWED_EMAIL` を本人のメールアドレスに変更する
-4. カスタムドメインの `[[routes]]` を有効化する（`wrangler.toml` 内のコメント参照）
+4. カスタムドメインの `[[routes]]` を有効化する（`wrangler.toml` 内のコメント参照）。
+   `workers_dev = false` のままにすること（workers.devのURLはAccessを通らないため無効化しています）
 5. デプロイする
    ```bash
    bun run deploy   # bun run build && wrangler deploy
    ```
 6. Cloudflare Zero Trust で、アプリのドメインに対して Access アプリケーションを作成し、
    本人のメールアドレスだけを許可するポリシーを付ける
-7. スマホでホーム画面に追加し、Accessのセッションが切れたときに再ログインへ戻れることを確認する
+7. Accessアプリ作成後、`wrangler.toml` に次の2つを設定して再デプロイする
+   - `ACCESS_TEAM_DOMAIN`: Zero Trustのチーム名から作る `<チーム名>.cloudflareaccess.com`
+   - `ACCESS_AUD`: Zero Trust > Access > アプリケーション > 対象アプリ > 設定にある
+     Application Audience (AUD) Tag
+8. スマホでホーム画面に追加し、Accessのセッションが切れたときに再ログインへ戻れることを確認する
+
+認証について: 本番（`ENVIRONMENT = "production"`）では、APIは毎回Cloudflare Accessの
+JWT（`Cf-Access-Jwt-Assertion` ヘッダ、無ければ `CF_Authorization` クッキー）の署名・
+発行者・AUD・有効期限・メールアドレスを検証します。メールアドレスのヘッダだけでは
+通りません（Accessを通らない経路では偽装できるため）。
+`ALLOWED_EMAIL` / `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` のいずれかが未設定・
+プレースホルダのままだと、全APIが401になります（設定が終わるまで閉じた状態です）。
+このとき画面はデモモード表示になりますが、表示されるのは仮データだけで、
+実データは見えません。実値（メールアドレス・AUD・database_id・ドメイン名）は
+Publicリポジトリにコミットしないでください。
 
 Cron（毎日22:00 UTC）は `wrangler.toml` の `[triggers]` で設定済みです。
 定期予定を36か月先まで補充し、最低残高を下回る見込みが新たに発生・悪化したときだけ通知レコードを作ります。

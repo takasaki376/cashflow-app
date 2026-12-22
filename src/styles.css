@@ -102,8 +102,8 @@ th { color: #77817a; font-weight: 600; }
 .tx-total { border: 0; background: none; padding: 0; font: inherit; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
 .tx-total.plus { color: #27785c; }
 .tx-total.minus { color: #b3402e; }
-.tx-popover { display: none; position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; min-width: 220px; background: #fff; border: 1px solid #ddd4c6; border-radius: 12px; box-shadow: 0 10px 28px rgba(60,50,30,.18); padding: 8px; text-align: left; }
-.tx-popover::before { content: ''; position: absolute; right: 18px; top: -6px; width: 10px; height: 10px; background: #fff; border-left: 1px solid #ddd4c6; border-top: 1px solid #ddd4c6; transform: rotate(45deg); }
+.tx-popover { display: none; position: absolute; left: 0; top: calc(100% + 6px); z-index: 30; min-width: 220px; background: #fff; border: 1px solid #ddd4c6; border-radius: 12px; box-shadow: 0 10px 28px rgba(60,50,30,.18); padding: 8px; text-align: left; }
+.tx-popover::before { content: ''; position: absolute; left: 18px; top: -6px; width: 10px; height: 10px; background: #fff; border-left: 1px solid #ddd4c6; border-top: 1px solid #ddd4c6; transform: rotate(45deg); }
 .tx-total-wrap:hover .tx-popover, .tx-total-wrap:focus-within .tx-popover, .tx-total-wrap.open .tx-popover { display: block; }
 .tx-popover-item { display: flex; justify-content: space-between; gap: 16px; width: 100%; border: 0; background: none; padding: 6px 8px; font: inherit; cursor: pointer; border-radius: 8px; text-align: left; }
 .tx-popover-item:hover { background: #f6f1e7; }

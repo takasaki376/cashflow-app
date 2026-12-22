@@ -293,6 +293,80 @@ app.post('/api/recurrence-rules/:id/generate', async (c) => {
   return c.json(await generateForRule(c.env, c.req.param('id'), b.horizonMonths ?? 36));
 });
 
+// Basic-settings edit (name/kind/account/day/adjustment/start/max count).
+// Future unprotected rows are regenerated from the new settings; past /
+// actual / confirmed / overridden rows are protected, same as amount
+// revision. Preview reports how many future rows move date.
+function parseRuleUpdate(b: Record<string, unknown>): Partial<RecurrenceRule> | null {
+  const name = typeof b.name === 'string' ? b.name.trim() : '';
+  const kind = b.kind;
+  const dayOfMonth = Number(b.dayOfMonth);
+  const startDate = typeof b.startDate === 'string' ? b.startDate : '';
+  const adjustment = b.businessDayAdjustment;
+  const maxOccurrences = b.maxOccurrences === null || b.maxOccurrences === undefined || b.maxOccurrences === ''
+    ? undefined : Number(b.maxOccurrences);
+  if (!name) return null;
+  if (kind !== 'income' && kind !== 'expense' && kind !== 'transfer') return null;
+  if (!Number.isInteger(dayOfMonth) || dayOfMonth < 1 || dayOfMonth > 31) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || addDays(startDate, 0) !== startDate) return null;
+  if (adjustment !== 'previous' && adjustment !== 'next' && adjustment !== 'none') return null;
+  if (maxOccurrences !== undefined && (!Number.isInteger(maxOccurrences) || maxOccurrences < 1)) return null;
+  return {
+    name, kind, dayOfMonth, isMonthEnd: dayOfMonth === 31, startDate,
+    businessDayAdjustment: adjustment, maxOccurrences,
+    accountId: typeof b.accountId === 'string' && b.accountId ? b.accountId : undefined,
+    fromAccountId: typeof b.fromAccountId === 'string' && b.fromAccountId ? b.fromAccountId : undefined,
+    toAccountId: typeof b.toAccountId === 'string' && b.toAccountId ? b.toAccountId : undefined,
+  };
+}
+async function ruleUpdatePreview(env: Env, rule: RecurrenceRule, update: Partial<RecurrenceRule>) {
+  const next: RecurrenceRule = { ...rule, ...update };
+  const existing = (await all(env.DB,
+    'SELECT * FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NULL', rule.id)).map(mapTx);
+  const { recreate, protect } = planRegeneration(existing, today());
+  const occurrences = generateOccurrences(next, addMonths(today(), 36), await loadCalendar(env));
+  const byIndex = new Map(recreate.map((t) => [t.occurrenceIndex, t]));
+  const changes: { occurrenceIndex?: number; oldDate: string; newDate: string }[] = [];
+  for (const occ of occurrences) {
+    const old = byIndex.get(occ.occurrenceIndex);
+    if (old && old.scheduledDate !== occ.scheduledDate) {
+      changes.push({ occurrenceIndex: occ.occurrenceIndex, oldDate: old.scheduledDate, newDate: occ.scheduledDate });
+    }
+  }
+  return {
+    changedCount: changes.length,
+    protectedCount: protect.length,
+    recreatedCount: recreate.length,
+    changes: changes.slice(0, 5),
+  };
+}
+app.post('/api/recurrence-rules/:id/update-preview', async (c) => {
+  const update = parseRuleUpdate(await c.req.json().catch(() => ({})));
+  if (!update) return c.json({ error: 'invalid rule fields' }, 400);
+  const rule = await loadRule(c.env, c.req.param('id'));
+  if (!rule) return c.json({ error: 'rule not found' }, 404);
+  return c.json(await ruleUpdatePreview(c.env, rule, update));
+});
+app.put('/api/recurrence-rules/:id', async (c) => {
+  const update = parseRuleUpdate(await c.req.json().catch(() => ({})));
+  if (!update) return c.json({ error: 'invalid rule fields' }, 400);
+  const rule = await loadRule(c.env, c.req.param('id'));
+  if (!rule) return c.json({ error: 'rule not found' }, 404);
+  const preview = await ruleUpdatePreview(c.env, rule, update);
+  await run(c.env.DB,
+    `UPDATE recurrence_rules SET name=?,kind=?,account_id=?,from_account_id=?,to_account_id=?,
+      day_of_month=?,is_month_end=?,start_date=?,max_occurrences=?,business_day_adjustment=?
+     WHERE id=?`,
+    update.name, update.kind,
+    update.kind === 'transfer' ? null : (update.accountId ?? rule.accountId ?? null),
+    update.kind === 'transfer' ? (update.fromAccountId ?? rule.fromAccountId ?? null) : null,
+    update.kind === 'transfer' ? (update.toAccountId ?? rule.toAccountId ?? null) : null,
+    update.dayOfMonth, update.isMonthEnd ? 1 : 0, update.startDate,
+    update.maxOccurrences ?? null, update.businessDayAdjustment, rule.id);
+  const generated = await generateForRule(c.env, rule.id);
+  return c.json({ ...preview, created: generated.created });
+});
+
 // Amount revision: overwrite already-materialized future rows from a date
 // (e.g. salary re-evaluation, mortgage rate change). Past / actual /
 // confirmed / individually overridden rows are never changed.

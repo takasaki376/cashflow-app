@@ -757,8 +757,11 @@ function RulesView({ accounts, txs, demoMode, notify, onGenerated, onReplaceTxs,
         onGenerated={onGenerated} onReload={onReload} /></>);
   }
   if (mode === 'revise') {
+    const target = rules.find((r) => r.id === targetRuleId);
     return (<>{back}
-      <AmountRevision key={targetRuleId} txs={txs} demoMode={demoMode} notify={notify}
+      {target && <RuleEdit key={target.id} rule={target} accounts={accounts} demoMode={demoMode}
+        notify={notify} onReload={onReload} />}
+      <AmountRevision key={`amount-${targetRuleId}`} txs={txs} demoMode={demoMode} notify={notify}
         initialRuleId={targetRuleId}
         onReplaceTxs={onReplaceTxs} onReload={onReload} /></>);
   }
@@ -794,13 +797,102 @@ function RulesView({ accounts, txs, demoMode, notify, onGenerated, onReplaceTxs,
             </span>
           </div>
           <b className="amt">{yen(currentAmount(r))}</b>
-          <button className="icon-btn" aria-label={`${r.name}の未来分を一括上書き`} title="未来分を一括上書き"
+          <button className="icon-btn" aria-label={`${r.name}を編集`} title="編集（基本設定＋金額改定）"
             onClick={() => { setTargetRuleId(r.id); setMode('revise'); }}><PencilIcon /></button>
           <button className="icon-btn danger" aria-label={`${r.name}の未来分を一括削除`} title="未来分を一括削除"
             onClick={() => { setTargetRuleId(r.id); setMode('terminate'); }}><TrashIcon /></button>
         </section>
       ))}
     </>
+  );
+}
+
+function RuleEdit({ rule, accounts, demoMode, notify, onReload }: {
+  rule: RecurrenceRule; accounts: Account[]; demoMode: boolean;
+  notify: (m: string) => void; onReload: () => Promise<void>;
+}) {
+  const [name, setName] = useState(rule.name);
+  const [kind, setKind] = useState(rule.kind);
+  const [accountId, setAccountId] = useState(rule.accountId ?? accounts[0]?.id ?? '');
+  const [fromAccountId, setFromAccountId] = useState(rule.fromAccountId ?? accounts[0]?.id ?? '');
+  const [toAccountId, setToAccountId] = useState(rule.toAccountId ?? accounts[1]?.id ?? accounts[0]?.id ?? '');
+  const [dayOfMonth, setDayOfMonth] = useState(String(rule.isMonthEnd ? 31 : rule.dayOfMonth));
+  const [adjustment, setAdjustment] = useState(rule.businessDayAdjustment);
+  const [startDate, setStartDate] = useState(rule.startDate);
+  const [maxOccurrences, setMaxOccurrences] = useState(rule.maxOccurrences ? String(rule.maxOccurrences) : '');
+  const [preview, setPreview] = useState<{
+    changedCount: number; protectedCount: number; recreatedCount: number;
+    changes: { oldDate: string; newDate: string }[];
+  } | null>(null);
+  const body = {
+    name, kind, accountId, fromAccountId, toAccountId,
+    dayOfMonth: Number(dayOfMonth), businessDayAdjustment: adjustment,
+    startDate, maxOccurrences: maxOccurrences === '' ? null : Number(maxOccurrences),
+  };
+  const valid = Boolean(name.trim()) && Number(dayOfMonth) >= 1 && Number(dayOfMonth) <= 31
+    && /^\d{4}-\d{2}-\d{2}$/.test(startDate)
+    && (kind !== 'transfer' || (fromAccountId && toAccountId && fromAccountId !== toAccountId));
+  const touch = () => setPreview(null);
+  return (
+    <section className="card narrow">
+      <h2>基本設定の編集：{rule.name}</h2>
+      <p className="sub">
+        発生日や休日ずれを変えると、未来分の予定を作り直します。
+        過去分・実績・確定・個別上書きした回は変更されません。発生日31日は月末扱いです。
+      </p>
+      <div className="field"><label>名前</label>
+        <input value={name} onChange={(e) => { setName(e.target.value); touch(); }} /></div>
+      <div className="field"><label>種別</label>
+        <select value={kind} onChange={(e) => { setKind(e.target.value as RecurrenceRule['kind']); touch(); }}>
+          <option value="income">収入</option><option value="expense">支出</option><option value="transfer">振替</option>
+        </select></div>
+      {kind === 'transfer' ? (<>
+        <div className="field"><label>振替元口座</label>
+          <select value={fromAccountId} onChange={(e) => { setFromAccountId(e.target.value); touch(); }}>
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select></div>
+        <div className="field"><label>振替先口座</label>
+          <select value={toAccountId} onChange={(e) => { setToAccountId(e.target.value); touch(); }}>
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select></div>
+      </>) : (
+        <div className="field"><label>口座</label>
+          <select value={accountId} onChange={(e) => { setAccountId(e.target.value); touch(); }}>
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select></div>
+      )}
+      <div className="field"><label>発生日（毎月○日、31日は月末）</label>
+        <input inputMode="numeric" value={dayOfMonth} onChange={(e) => { setDayOfMonth(e.target.value); touch(); }} /></div>
+      <div className="field"><label>休日ずれ</label>
+        <select value={adjustment} onChange={(e) => { setAdjustment(e.target.value as RecurrenceRule['businessDayAdjustment']); touch(); }}>
+          <option value="previous">前営業日</option>
+          <option value="next">翌営業日</option>
+          <option value="none">ずらさない</option>
+        </select></div>
+      <div className="field"><label>開始日</label>
+        <input type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); touch(); }} /></div>
+      <div className="field"><label>全回数（空欄＝回数指定なし）</label>
+        <input inputMode="numeric" value={maxOccurrences} onChange={(e) => { setMaxOccurrences(e.target.value); touch(); }} /></div>
+      <button className="btn ghost" disabled={!valid || demoMode} onClick={async () => {
+        setPreview(await apiSend(`/api/recurrence-rules/${rule.id}/update-preview`, 'POST', body));
+      }}>プレビュー</button>
+      {preview && (
+        <div>
+          <div className="row"><span>日付が変わる未来の予定</span><b>{preview.changedCount}件</b></div>
+          <div className="row"><span>保護されて変わらない予定</span><b>{preview.protectedCount}件</b></div>
+          {preview.changes.map((ch, i) => (
+            <div key={i} className="row stack-mobile"><span>{ch.oldDate}</span><b className="amt">→ {ch.newDate}</b></div>
+          ))}
+          <button className="btn wide" onClick={async () => {
+            const result = await apiSend<{ changedCount: number; protectedCount: number }>(
+              `/api/recurrence-rules/${rule.id}`, 'PUT', body);
+            await onReload();
+            notify(`基本設定を保存しました：日付が変わる予定${result.changedCount}件、保護${result.protectedCount}件。`);
+            setPreview(null);
+          }}>この内容で保存する</button>
+        </div>
+      )}
+    </section>
   );
 }
 

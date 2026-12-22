@@ -426,7 +426,9 @@ function DailyView({ accounts, txs, demoMode, ym, setYm, goTransfer, onEdit }: {
                       </button>
                       <span className="tx-popover" role="tooltip">
                         {cell.items.map(({ tx, amountYen }) => (
-                          <button key={tx.id} className="tx-popover-item" title="クリックして金額・状態を編集"
+                          <button key={tx.id}
+                            className={`tx-popover-item${tx.status === 'confirmed' || tx.status === 'actual' ? '' : ' unconfirmed'}`}
+                            title="クリックして金額・状態を編集"
                             onClick={() => onEdit(tx)}>
                             <span>{tx.kind === 'transfer'
                               ? `振替${amountYen < 0 ? '→' : '←'}${accounts.find((a) => a.id === (amountYen < 0 ? tx.toAccountId : tx.fromAccountId))?.name ?? ''}`
@@ -1001,6 +1003,7 @@ function RuleEdit({ rule, accounts, demoMode, notify, onReload }: {
   const [adjustment, setAdjustment] = useState(rule.businessDayAdjustment);
   const [startDate, setStartDate] = useState(rule.startDate);
   const [maxOccurrences, setMaxOccurrences] = useState(rule.maxOccurrences ? String(rule.maxOccurrences) : '');
+  const [defaultStatus, setDefaultStatus] = useState<'forecast' | 'confirmed'>(rule.defaultStatus === 'confirmed' ? 'confirmed' : 'forecast');
   const [preview, setPreview] = useState<{
     changedCount: number; protectedCount: number; recreatedCount: number;
     changes: { oldDate: string; newDate: string }[];
@@ -1008,7 +1011,7 @@ function RuleEdit({ rule, accounts, demoMode, notify, onReload }: {
   const body = {
     name, kind, accountId, fromAccountId, toAccountId,
     dayOfMonth: Number(dayOfMonth), businessDayAdjustment: adjustment,
-    startDate, maxOccurrences: maxOccurrences === '' ? null : Number(maxOccurrences),
+    startDate, maxOccurrences: maxOccurrences === '' ? null : Number(maxOccurrences), defaultStatus,
   };
   const valid = Boolean(name.trim()) && Number(dayOfMonth) >= 1 && Number(dayOfMonth) <= 31
     && /^\d{4}-\d{2}-\d{2}$/.test(startDate)
@@ -1052,6 +1055,11 @@ function RuleEdit({ rule, accounts, demoMode, notify, onReload }: {
         </select></div>
       <div className="field"><label>開始日</label>
         <input type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); touch(); }} /></div>
+      <div className="field"><label>金額の状態</label>
+        <select value={defaultStatus} onChange={(e) => { setDefaultStatus(e.target.value as 'forecast' | 'confirmed'); touch(); }}>
+          <option value="forecast">未確定（見込み）</option>
+          <option value="confirmed">確定</option>
+        </select></div>
       <div className="field"><label>全回数（空欄＝回数指定なし）</label>
         <input inputMode="numeric" value={maxOccurrences} onChange={(e) => { setMaxOccurrences(e.target.value); touch(); }} /></div>
       <button className="btn ghost" disabled={!valid || demoMode} onClick={async () => {
@@ -1090,6 +1098,7 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
   const [startDate, setStartDate] = useState(todayIso());
   const [maxOccurrences, setMaxOccurrences] = useState('');
   const [isCard, setIsCard] = useState(false);
+  const [defaultStatus, setDefaultStatus] = useState<'forecast' | 'confirmed'>('forecast');
   const [closingDay, setClosingDay] = useState('15');
   const [paymentOffset, setPaymentOffset] = useState('1');
   const cardMode = kind === 'expense' && isCard;
@@ -1133,12 +1142,17 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
             <option value="previous">前営業日</option><option value="next">翌営業日</option><option value="none">ずらさない</option>
           </select></div>
         <div className="field"><label>開始日</label><input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} /></div>
+        <div className="field"><label>金額の状態</label>
+          <select value={defaultStatus} onChange={(e) => setDefaultStatus(e.target.value as 'forecast' | 'confirmed')}>
+            <option value="forecast">未確定（見込み）</option>
+            <option value="confirmed">確定（分割払いなど金額が決まっているもの）</option>
+          </select></div>
         <div className="field"><label>全回数（分割支払いのみ、任意）</label><input inputMode="numeric" value={maxOccurrences} onChange={(e) => setMaxOccurrences(e.target.value)} /></div>
         <button className="btn wide" disabled={!name || !amount || !accountId || (cardMode && !closingDay)} onClick={async () => {
           const rule = {
             id: `local-rule-${Date.now()}`, name, kind, accountId, intervalMonths: 1,
             dayOfMonth: Number(day), startDate, businessDayAdjustment: adjustment,
-            defaultStatus: 'forecast' as const, isActive: true,
+            defaultStatus, isActive: true,
             maxOccurrences: maxOccurrences ? Number(maxOccurrences) : undefined,
             amounts: [{ effectiveFrom: startDate, amountYen: Number(amount) }],
           };

@@ -48,7 +48,7 @@ export interface RecurrenceRule {
   endDate?: ISODate;
   maxOccurrences?: number;
   businessDayAdjustment: BusinessDayAdjustment;
-  defaultStatus: Extract<TransactionStatus, 'estimate' | 'forecast'>;
+  defaultStatus: Extract<TransactionStatus, 'estimate' | 'forecast' | 'confirmed'>;
   isActive: boolean;
   /** Amount history: applicable from a date. Latest entry <= occurrence wins. */
   amounts: { effectiveFrom: ISODate; amountYen: number }[];

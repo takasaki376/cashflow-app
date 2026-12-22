@@ -308,6 +308,7 @@ function parseRuleUpdate(b: Record<string, unknown>): Partial<RecurrenceRule> | 
   const dayOfMonth = Number(b.dayOfMonth);
   const startDate = typeof b.startDate === 'string' ? b.startDate : '';
   const adjustment = b.businessDayAdjustment;
+  const defaultStatus = b.defaultStatus === 'confirmed' ? 'confirmed' : 'forecast';
   const maxOccurrences = b.maxOccurrences === null || b.maxOccurrences === undefined || b.maxOccurrences === ''
     ? undefined : Number(b.maxOccurrences);
   if (!name) return null;
@@ -318,7 +319,7 @@ function parseRuleUpdate(b: Record<string, unknown>): Partial<RecurrenceRule> | 
   if (maxOccurrences !== undefined && (!Number.isInteger(maxOccurrences) || maxOccurrences < 1)) return null;
   return {
     name, kind, dayOfMonth, isMonthEnd: dayOfMonth === 31, startDate,
-    businessDayAdjustment: adjustment, maxOccurrences,
+    businessDayAdjustment: adjustment, maxOccurrences, defaultStatus,
     accountId: typeof b.accountId === 'string' && b.accountId ? b.accountId : undefined,
     fromAccountId: typeof b.fromAccountId === 'string' && b.fromAccountId ? b.fromAccountId : undefined,
     toAccountId: typeof b.toAccountId === 'string' && b.toAccountId ? b.toAccountId : undefined,
@@ -360,14 +361,24 @@ app.put('/api/recurrence-rules/:id', async (c) => {
   const preview = await ruleUpdatePreview(c.env, rule, update);
   await run(c.env.DB,
     `UPDATE recurrence_rules SET name=?,kind=?,account_id=?,from_account_id=?,to_account_id=?,
-      day_of_month=?,is_month_end=?,start_date=?,max_occurrences=?,business_day_adjustment=?
+      day_of_month=?,is_month_end=?,start_date=?,max_occurrences=?,business_day_adjustment=?,default_status=?
      WHERE id=?`,
     update.name, update.kind,
     update.kind === 'transfer' ? null : (update.accountId ?? rule.accountId ?? null),
     update.kind === 'transfer' ? (update.fromAccountId ?? rule.fromAccountId ?? null) : null,
     update.kind === 'transfer' ? (update.toAccountId ?? rule.toAccountId ?? null) : null,
     update.dayOfMonth, update.isMonthEnd ? 1 : 0, update.startDate,
-    update.maxOccurrences ?? null, update.businessDayAdjustment, rule.id);
+    update.maxOccurrences ?? null, update.businessDayAdjustment,
+    update.defaultStatus ?? rule.defaultStatus, rule.id);
+  if ((update.defaultStatus ?? rule.defaultStatus) === 'forecast' && rule.defaultStatus === 'confirmed') {
+    // Downgrading 確定→未確定: rule-generated future rows that were never
+    // individually edited follow the rule (individually confirmed rows are
+    // overridden and stay confirmed).
+    await run(c.env.DB,
+      `UPDATE transactions SET status='forecast'
+       WHERE recurrence_rule_id=? AND deleted_at IS NULL AND is_overridden=0
+         AND status='confirmed' AND nominal_date>=?`, rule.id, today());
+  }
   const generated = await generateForRule(c.env, rule.id);
   return c.json({ ...preview, created: generated.created });
 });

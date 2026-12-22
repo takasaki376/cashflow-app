@@ -198,7 +198,7 @@ export default function App() {
           </>
         )}
 
-        {view === 'daily' && <DailyView accounts={accounts} txs={txs} ym={dailyYm} setYm={setDailyYm}
+        {view === 'daily' && <DailyView accounts={accounts} txs={txs} demoMode={demoMode} ym={dailyYm} setYm={setDailyYm}
             goTransfer={() => setView('transfer')}
             onEdit={(t) => { setEditingTx(t); setView('entry'); }} />}
         {view === 'monthly' && (
@@ -322,11 +322,24 @@ function BalanceChart({ values }: { values: number[] }) {
   );
 }
 
-function DailyView({ accounts, txs, ym, setYm, goTransfer, onEdit }: {
-  accounts: Account[]; txs: Transaction[]; ym: string; setYm: (v: string) => void;
+function DailyView({ accounts, txs, demoMode, ym, setYm, goTransfer, onEdit }: {
+  accounts: Account[]; txs: Transaction[]; demoMode: boolean; ym: string; setYm: (v: string) => void;
   goTransfer: () => void; onEdit: (t: Transaction) => void;
 }) {
   const [openKey, setOpenKey] = useState<string | null>(null);
+  const [holidayNames, setHolidayNames] = useState<Map<string, string>>(new Map());
+  const year = Number(ym.slice(0, 4));
+  useEffect(() => {
+    if (demoMode) {
+      setHolidayNames(new Map(holidayListForYear(year).map((h) => [h.date, h.name])));
+      return;
+    }
+    let cancelled = false;
+    apiGet<{ year: number; holidays: HolidayEntry[] }>(`/api/holidays?year=${year}`)
+      .then((res) => { if (!cancelled) setHolidayNames(new Map(res.holidays.map((h) => [h.date, h.name]))); })
+      .catch(() => { if (!cancelled) setHolidayNames(new Map(holidayListForYear(year).map((h) => [h.date, h.name]))); });
+    return () => { cancelled = true; };
+  }, [demoMode, year]);
   const rows = useMemo(() => {
     const perAccount = accounts.map((account) => {
       const daily = dailyBalances(account, txs, monthEnd(ym)).filter((d) => d.date.startsWith(ym));
@@ -381,7 +394,10 @@ function DailyView({ accounts, txs, ym, setYm, goTransfer, onEdit }: {
         </thead>
         <tbody>{rows.map((r) => (
           <tr key={r.date}>
-            <td className="daily-date">{r.date.slice(5)}</td>
+            <td className={`daily-date${weekday(r.date) === 0 || holidayNames.has(r.date) ? ' holiday' : ''}`}
+              title={holidayNames.get(r.date)}>
+              {Number(r.date.slice(8))}日({WEEKDAY_NAMES[weekday(r.date)]})
+            </td>
             {r.cells.map((cell) => {
               const key = `${r.date}-${cell.account.id}`;
               return [

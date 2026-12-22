@@ -194,6 +194,14 @@ app.delete('/api/transactions/:id', async (c) => {
 });
 
 // ---------- recurrence rules ----------
+async function setRuleDefaultStatus(env: Env, id: string, status: string): Promise<void> {
+  const cols = await all(env.DB, 'PRAGMA table_info(recurrence_rules)');
+  if (cols.some((col) => col.name === 'default_status_v2')) {
+    await run(env.DB, 'UPDATE recurrence_rules SET default_status_v2=? WHERE id=?', status, id);
+  } else {
+    await run(env.DB, 'UPDATE recurrence_rules SET default_status=? WHERE id=?', status, id);
+  }
+}
 async function loadRule(env: Env, id: string): Promise<RecurrenceRule | null> {
   const r = await first(env.DB, 'SELECT * FROM recurrence_rules WHERE id=?', id);
   if (!r) return null;
@@ -210,7 +218,7 @@ async function loadRule(env: Env, id: string): Promise<RecurrenceRule | null> {
     startDate: String(r.start_date), endDate: (r.end_date as string) ?? undefined,
     maxOccurrences: r.max_occurrences == null ? undefined : Number(r.max_occurrences),
     businessDayAdjustment: r.business_day_adjustment as RecurrenceRule['businessDayAdjustment'],
-    defaultStatus: r.default_status as RecurrenceRule['defaultStatus'],
+    defaultStatus: (r.default_status_v2 ?? r.default_status) as RecurrenceRule['defaultStatus'],
     isActive: Number(r.is_active) === 1,
     amounts: amounts.map((a) => ({ effectiveFrom: String(a.effective_from), amountYen: Number(a.amount_yen) })),
   };
@@ -243,7 +251,10 @@ app.post('/api/recurrence-rules', async (c) => {
     id, b.name, b.kind, b.accountId ?? null, b.fromAccountId ?? null, b.toAccountId ?? null,
     b.categoryId ?? null, b.intervalMonths ?? 1, b.dayOfMonth ?? 1, b.isMonthEnd ? 1 : 0,
     b.startDate, b.endDate ?? null, b.maxOccurrences ?? null,
-    b.businessDayAdjustment ?? 'none', b.defaultStatus ?? 'forecast', b.isActive === false ? 0 : 1);
+    b.businessDayAdjustment ?? 'none',
+    b.defaultStatus === 'confirmed' ? 'forecast' : (b.defaultStatus ?? 'forecast'),
+    b.isActive === false ? 0 : 1);
+  await setRuleDefaultStatus(c.env, id, b.defaultStatus ?? 'forecast');
   for (const a of b.amounts ?? []) {
     await run(c.env.DB, 'INSERT INTO recurrence_rule_amounts (id,rule_id,effective_from,amount_yen) VALUES (?,?,?,?)',
       newId(), id, a.effectiveFrom, a.amountYen);
@@ -361,15 +372,15 @@ app.put('/api/recurrence-rules/:id', async (c) => {
   const preview = await ruleUpdatePreview(c.env, rule, update);
   await run(c.env.DB,
     `UPDATE recurrence_rules SET name=?,kind=?,account_id=?,from_account_id=?,to_account_id=?,
-      day_of_month=?,is_month_end=?,start_date=?,max_occurrences=?,business_day_adjustment=?,default_status=?
+      day_of_month=?,is_month_end=?,start_date=?,max_occurrences=?,business_day_adjustment=?
      WHERE id=?`,
     update.name, update.kind,
     update.kind === 'transfer' ? null : (update.accountId ?? rule.accountId ?? null),
     update.kind === 'transfer' ? (update.fromAccountId ?? rule.fromAccountId ?? null) : null,
     update.kind === 'transfer' ? (update.toAccountId ?? rule.toAccountId ?? null) : null,
     update.dayOfMonth, update.isMonthEnd ? 1 : 0, update.startDate,
-    update.maxOccurrences ?? null, update.businessDayAdjustment,
-    update.defaultStatus ?? rule.defaultStatus, rule.id);
+    update.maxOccurrences ?? null, update.businessDayAdjustment, rule.id);
+  await setRuleDefaultStatus(c.env, rule.id, update.defaultStatus ?? rule.defaultStatus);
   if ((update.defaultStatus ?? rule.defaultStatus) === 'forecast' && rule.defaultStatus === 'confirmed') {
     // Downgrading 確定→未確定: rule-generated future rows that were never
     // individually edited follow the rule (individually confirmed rows are

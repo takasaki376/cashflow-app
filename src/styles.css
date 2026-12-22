@@ -85,3 +85,8 @@ th { color: #77817a; font-weight: 600; }
   .moremenu button { border: 0; background: none; font-size: 13px; color: #4a554e; padding: 10px 4px; cursor: pointer; border-radius: 8px; }
   .moremenu button.on { background: #e8f1ec; color: #315c4d; font-weight: 700; }
 }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: 999px; border: 1px solid #ddd4c6; background: #fff; color: #4a554e; cursor: pointer; flex: none; }
+.icon-btn.primary { background: #315c4d; border-color: #315c4d; color: #fff; }
+.icon-btn.danger { color: #b3402e; }
+.rule-row { display: flex; align-items: center; gap: 10px; }
+.rule-main { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }

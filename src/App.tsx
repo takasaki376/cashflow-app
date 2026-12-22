@@ -223,17 +223,10 @@ export default function App() {
         {view === 'transfer' && <TransferForm accounts={accounts} txs={txs} onSubmit={addTransaction} />}
         {view === 'entry' && <EntryForm accounts={accounts} onSubmit={addTransaction} />}
         {view === 'rules' && (
-          <>
-            <RuleForm accounts={accounts} demoMode={demoMode} notify={setMessage}
-              onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])}
-              onReload={reloadTxsAndCards} />
-            <AmountRevision txs={txs} demoMode={demoMode} notify={setMessage}
-              onReplaceTxs={setTxs}
-              onReload={reloadTxsAndCards} />
-            <RuleTermination txs={txs} demoMode={demoMode} notify={setMessage}
-              onReplaceTxs={setTxs}
-              onReload={reloadTxsAndCards} />
-          </>
+          <RulesView accounts={accounts} txs={txs} demoMode={demoMode} notify={setMessage}
+            onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])}
+            onReplaceTxs={setTxs}
+            onReload={reloadTxsAndCards} />
         )}
         {view === 'accounts' && (
           <AccountManager accounts={accounts} demoMode={demoMode} notify={setMessage}
@@ -716,6 +709,101 @@ function EntryForm({ accounts, onSubmit }: { accounts: Account[]; onSubmit: (t: 
   );
 }
 
+const PlusIcon = () => (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+);
+const PencilIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" /></svg>
+);
+const TrashIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /></svg>
+);
+
+function RulesView({ accounts, txs, demoMode, notify, onGenerated, onReplaceTxs, onReload }: {
+  accounts: Account[]; txs: Transaction[]; demoMode: boolean; notify: (m: string) => void;
+  onGenerated: (rows: Transaction[]) => void;
+  onReplaceTxs: (rows: Transaction[]) => void; onReload: () => Promise<void>;
+}) {
+  const [mode, setMode] = useState<'list' | 'create' | 'revise' | 'terminate'>('list');
+  const [targetRuleId, setTargetRuleId] = useState('');
+  const [rules, setRules] = useState<RecurrenceRule[]>([]);
+  const [loaded, setLoaded] = useState(false);
+
+  async function loadRules() {
+    if (demoMode) { setLoaded(true); return; }
+    try {
+      setRules(await apiGet<RecurrenceRule[]>('/api/recurrence-rules'));
+    } catch { /* keep current list */ }
+    setLoaded(true);
+  }
+  useEffect(() => { void loadRules(); }, [demoMode, mode]);
+
+  const accountName = (id?: string) => accounts.find((a) => a.id === id)?.name ?? '';
+  const kindLabel = (k: RecurrenceRule['kind']) => k === 'income' ? '収入' : k === 'expense' ? '支出' : '振替';
+  const adjustLabel = (r: RecurrenceRule) => r.businessDayAdjustment === 'previous' ? '前営業日'
+    : r.businessDayAdjustment === 'next' ? '翌営業日' : 'ずらさない';
+  const currentAmount = (r: RecurrenceRule) => {
+    const sorted = [...r.amounts].sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+    const applicable = sorted.filter((a) => a.effectiveFrom <= todayIso());
+    return (applicable[applicable.length - 1] ?? sorted[0])?.amountYen ?? 0;
+  };
+  const back = (
+    <button className="btn ghost" onClick={() => setMode('list')}>← 一覧に戻る</button>
+  );
+
+  if (mode === 'create') {
+    return (<>{back}
+      <RuleForm accounts={accounts} demoMode={demoMode} notify={notify}
+        onGenerated={onGenerated} onReload={onReload} /></>);
+  }
+  if (mode === 'revise') {
+    return (<>{back}
+      <AmountRevision key={targetRuleId} txs={txs} demoMode={demoMode} notify={notify}
+        initialRuleId={targetRuleId}
+        onReplaceTxs={onReplaceTxs} onReload={onReload} /></>);
+  }
+  if (mode === 'terminate') {
+    return (<>{back}
+      <RuleTermination key={targetRuleId} txs={txs} demoMode={demoMode} notify={notify}
+        initialRuleId={targetRuleId}
+        onReplaceTxs={onReplaceTxs} onReload={onReload} /></>);
+  }
+  return (
+    <>
+      <header className="top">
+        <div><h1>定期ルール</h1><div className="sub">登録済み {rules.length}件</div></div>
+        <button className="icon-btn primary" aria-label="定期ルールを登録" title="定期ルールを登録"
+          onClick={() => setMode('create')}><PlusIcon /></button>
+      </header>
+      {demoMode && <p className="sub">デモモードでは登録済みルールの一覧は表示されません。</p>}
+      {!demoMode && loaded && rules.length === 0 && (
+        <section className="card"><p className="sub">まだ定期ルールが登録されていません。右上の＋から登録してください。</p></section>
+      )}
+      {rules.map((r) => (
+        <section key={r.id} className="card rule-row">
+          <div className="rule-main">
+            <b>{r.name}</b>
+            <span className="sub">
+              {kindLabel(r.kind)}・{accountName(r.accountId ?? r.fromAccountId)}
+              {r.kind === 'transfer' ? ` → ${accountName(r.toAccountId)}` : ''}
+              ・毎月{r.isMonthEnd ? '末日' : `${r.dayOfMonth}日`}（{adjustLabel(r)}）
+              ・{r.startDate}開始
+              {r.maxOccurrences ? `・全${r.maxOccurrences}回` : ''}
+              {r.endDate ? `・${r.endDate}終了` : ''}
+              {!r.isActive ? '・無効' : ''}
+            </span>
+          </div>
+          <b className="amt">{yen(currentAmount(r))}</b>
+          <button className="icon-btn" aria-label={`${r.name}の未来分を一括上書き`} title="未来分を一括上書き"
+            onClick={() => { setTargetRuleId(r.id); setMode('revise'); }}><PencilIcon /></button>
+          <button className="icon-btn danger" aria-label={`${r.name}の未来分を一括削除`} title="未来分を一括削除"
+            onClick={() => { setTargetRuleId(r.id); setMode('terminate'); }}><TrashIcon /></button>
+        </section>
+      ))}
+    </>
+  );
+}
+
 function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
   accounts: Account[]; demoMode: boolean; notify: (m: string) => void;
   onGenerated: (rows: Transaction[]) => void; onReload: () => Promise<void>;
@@ -848,12 +936,12 @@ function useRecurrenceRuleOptions(txs: Transaction[], demoMode: boolean) {
   return { rules: demoMode ? demoRules : apiRules, loadRules };
 }
 
-function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
-  txs: Transaction[]; demoMode: boolean; notify: (m: string) => void;
+function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload, initialRuleId }: {
+  txs: Transaction[]; demoMode: boolean; notify: (m: string) => void; initialRuleId?: string;
   onReplaceTxs: (rows: Transaction[]) => void; onReload: () => Promise<void>;
 }) {
   const { rules, loadRules } = useRecurrenceRuleOptions(txs, demoMode);
-  const [ruleId, setRuleId] = useState('');
+  const [ruleId, setRuleId] = useState(initialRuleId ?? '');
   const selectedRuleId = rules.some((r) => r.id === ruleId) ? ruleId : (rules[0]?.id ?? '');
   const [effectiveFrom, setEffectiveFrom] = useState(addMonths(todayIso(), 6));
   const [amount, setAmount] = useState('');
@@ -939,12 +1027,12 @@ function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload }: {
   );
 }
 
-function RuleTermination({ txs, demoMode, notify, onReplaceTxs, onReload }: {
-  txs: Transaction[]; demoMode: boolean; notify: (m: string) => void;
+function RuleTermination({ txs, demoMode, notify, onReplaceTxs, onReload, initialRuleId }: {
+  txs: Transaction[]; demoMode: boolean; notify: (m: string) => void; initialRuleId?: string;
   onReplaceTxs: (rows: Transaction[]) => void; onReload: () => Promise<void>;
 }) {
   const { rules, loadRules } = useRecurrenceRuleOptions(txs, demoMode);
-  const [ruleId, setRuleId] = useState('');
+  const [ruleId, setRuleId] = useState(initialRuleId ?? '');
   const selectedRuleId = rules.some((r) => r.id === ruleId) ? ruleId : (rules[0]?.id ?? '');
   const [fromDate, setFromDate] = useState(todayIso());
   const [preview, setPreview] = useState<TerminationPreview | null>(null);

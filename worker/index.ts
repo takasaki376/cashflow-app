@@ -185,6 +185,17 @@ app.put('/api/transactions/:id', async (c) => {
     b.kind, b.scheduledDate, b.accountId ?? null, b.fromAccountId ?? null, b.toAccountId ?? null,
     b.amountYen, b.name, b.categoryId ?? null, b.note ?? null, b.status ?? 'forecast',
     overridden ? 1 : 0, c.req.param('id'));
+  // If this row is a card cycle's payment, the cycle's planned amount is the
+  // same value: editing the payment in 日別残高 must show in カード消込 too.
+  const cycle = await first(c.env.DB,
+    'SELECT id FROM card_billing_cycles WHERE payment_transaction_id=?', c.req.param('id'));
+  if (cycle) {
+    const confirmed = b.status === 'confirmed' || b.status === 'actual';
+    await run(c.env.DB,
+      `UPDATE card_billing_cycles SET planned_yen=?, confirmed_yen=?,
+       version=version+1, updated_at=datetime('now') WHERE id=?`,
+      b.amountYen, confirmed ? b.amountYen : null, String(cycle.id));
+  }
   return c.json({ ok: true });
 });
 app.delete('/api/transactions/:id', async (c) => {
@@ -652,11 +663,18 @@ async function syncCyclePayment(env: Env, cycleId: string): Promise<void> {
   }
   if (txId) {
     const tx = await first(env.DB,
-      'SELECT recurrence_rule_id,status,is_overridden FROM transactions WHERE id=?', txId);
+      'SELECT recurrence_rule_id,status,is_overridden,amount_yen FROM transactions WHERE id=?', txId);
     // Individually overridden / confirmed / actual payment rows are
     // protected everywhere else; do not let a planned/usage sync silently
     // overwrite them back (that would be a one-sided update in reverse).
+    // Instead the cycle follows the edited payment amount, so カード消込
+    // shows the same value as 日別残高.
     if (tx && (Number(tx.is_overridden) === 1 || tx.status === 'actual' || tx.status === 'confirmed')) {
+      const confirmed = tx.status === 'actual' || tx.status === 'confirmed';
+      await run(env.DB,
+        `UPDATE card_billing_cycles SET planned_yen=?, confirmed_yen=?,
+         version=version+1, updated_at=datetime('now') WHERE id=?`,
+        Number(tx.amount_yen), confirmed ? Number(tx.amount_yen) : null, cycleId);
       return;
     }
     if (tx?.recurrence_rule_id) {
@@ -821,6 +839,12 @@ app.post('/api/cards/:id/current-cycle', async (c) => {
 });
 app.get('/api/card-cycles', async (c) => {
   const cardId = c.req.query('cardId');
+  const openCycles = cardId
+    ? await all(c.env.DB,
+      "SELECT id FROM card_billing_cycles WHERE card_id=? AND status IN ('open','closed')", cardId)
+    : await all(c.env.DB,
+      "SELECT id FROM card_billing_cycles WHERE status IN ('open','closed')");
+  for (const oc of openCycles) await syncCyclePayment(c.env, String(oc.id));
   const rows = cardId
     ? await all(c.env.DB, 'SELECT * FROM card_billing_cycles WHERE card_id=? ORDER BY payment_date', cardId)
     : await all(c.env.DB, 'SELECT * FROM card_billing_cycles ORDER BY payment_date');

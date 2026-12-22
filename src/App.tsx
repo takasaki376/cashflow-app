@@ -84,10 +84,11 @@ export default function App() {
           apiGet<Account[]>('/api/accounts'),
           apiGet<Transaction[]>('/api/transactions'),
         ]);
-        if (acc.length > 0) {
-          setAccounts(acc); setTxs(transactions); setDemoMode(false);
-          await loadReference().catch(() => { /* keep demo list */ });
-        }
+        // API reachable = real data mode, even before any account exists.
+        setAccounts(acc); setTxs(transactions); setDemoMode(false);
+        await loadReference().catch(() => { /* keep demo list */ });
+        const notifs = await apiGet<{ id: string; title: string; body: string; created_at: string; is_read: number }[]>('/api/notifications').catch(() => []);
+        setNotifications(notifs.map((n) => ({ id: n.id, title: n.title, body: n.body, createdAt: n.created_at, isRead: n.is_read === 1 })));
       } catch { /* demo mode */ }
     })();
   }, []);
@@ -131,6 +132,7 @@ export default function App() {
       </aside>
       <main className="main" key={demoMode ? 'demo' : 'api'}>
         {demoMode && <div className="demo-banner">デモモード：APIに接続できないため仮データを表示しています。入力はこの画面内だけに反映されます。</div>}
+        {!demoMode && accounts.length === 0 && <div className="demo-banner">口座がまだ登録されていません。「口座管理」から銀行口座と初期残高を登録してください。</div>}
         {message && <div className="toast" onClick={() => setMessage('')}>{message}</div>}
 
         {view === 'home' && (

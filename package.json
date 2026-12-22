@@ -12,6 +12,8 @@
     "test:watch": "vitest",
     "db:migrate:local": "wrangler d1 migrations apply cashflow-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply cashflow-db --remote --config wrangler.production.toml",
+    "config:production": "node scripts/write-production-config.mjs",
+    "deploy:ci": "bun run config:production && wrangler d1 migrations apply cashflow-db --remote --config wrangler.production.toml && wrangler deploy --config wrangler.production.toml",
     "deploy": "bun run build && wrangler deploy --config wrangler.production.toml"
   },
   "dependencies": {

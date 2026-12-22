@@ -90,6 +90,23 @@ APIに接続できない場合、画面は仮データのデモモードで表�
      Application Audience (AUD) Tag
 8. スマホでホーム画面に追加し、Accessのセッションが切れたときに再ログインへ戻れることを確認する
 
+GitHubのmainブランチへプッシュしたら自動デプロイする場合は、Cloudflareの
+Workers Builds（Worker > Settings > Build）で次のように設定します。
+実値はリポジトリに入れず、ビルド変数としてCloudflare側にだけ置きます。
+
+- ビルドコマンド: `bun run build`
+- デプロイコマンド: `bun run deploy:ci`（本番設定の生成→D1マイグレーション→デプロイ）
+- ビルド変数（Variables and secrets。値はシークレット扱い推奨）:
+  - `CASHFLOW_D1_DATABASE_ID`: D1データベースのID
+  - `CASHFLOW_ALLOWED_EMAIL`: Accessポリシーで許可する本人のメールアドレス
+  - `CASHFLOW_ACCESS_TEAM_DOMAIN`: `<チーム名>.cloudflareaccess.com`
+  - `CASHFLOW_ACCESS_AUD`: AccessアプリのApplication Audience (AUD) Tag
+  - `CASHFLOW_CUSTOM_DOMAIN`: アプリのサブドメイン
+
+`bun run config:production` が雛形から `wrangler.production.toml` を生成します。
+変数が足りない場合は、不足している変数名を表示して失敗します（値は表示しません）。
+D1データベースとAccessアプリケーションは、先にCloudflare画面で作成しておく必要があります。
+
 認証について: 本番（`ENVIRONMENT = "production"`）では、APIは毎回Cloudflare Accessの
 JWT（`Cf-Access-Jwt-Assertion` ヘッダ、無ければ `CF_Authorization` クッキー）の署名・
 発行者・AUD・有効期限・メールアドレスを検証します。メールアドレスのヘッダだけでは

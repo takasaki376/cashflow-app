@@ -132,6 +132,18 @@ export default function App() {
     setMessage(`「${t.name}」を更新しました。この回だけの変更として保護され、定期ルールの再生成でも上書きされません。`);
   }
 
+  async function deleteEditedTransaction(t: Transaction) {
+    if (!demoMode) {
+      await apiSend(`/api/transactions/${t.id}`, 'DELETE');
+      await reloadTxsAndCards();
+    } else {
+      setTxs((prev) => prev.filter((x) => x.id !== t.id));
+    }
+    setEditingTx(null);
+    setView('daily');
+    setMessage(`「${t.name}」（${t.scheduledDate}）を削除しました。`);
+  }
+
   return (
     <div className="layout">
       <aside className="sidebar">
@@ -238,7 +250,7 @@ export default function App() {
 
         {view === 'transfer' && <TransferForm accounts={accounts} txs={txs} onSubmit={addTransaction} />}
         {view === 'entry' && <EntryForm key={editingTx?.id ?? 'new'} accounts={accounts} initial={editingTx}
-            onSubmit={addTransaction} onSaveEdit={saveEditedTransaction}
+            onSubmit={addTransaction} onSaveEdit={saveEditedTransaction} onDeleteEdit={deleteEditedTransaction}
             onCancelEdit={() => { setEditingTx(null); setView('daily'); }} />}
         {view === 'rules' && (
           <RulesView accounts={accounts} txs={txs} demoMode={demoMode} notify={setMessage}
@@ -754,10 +766,11 @@ function TransferForm({ accounts, txs, onSubmit }: { accounts: Account[]; txs: T
   );
 }
 
-function EntryForm({ accounts, initial, onSubmit, onSaveEdit, onCancelEdit }: {
+function EntryForm({ accounts, initial, onSubmit, onSaveEdit, onDeleteEdit, onCancelEdit }: {
   accounts: Account[]; initial: Transaction | null;
   onSubmit: (t: Omit<Transaction, 'id'>) => Promise<void>;
   onSaveEdit: (t: Transaction) => Promise<void>;
+  onDeleteEdit: (t: Transaction) => Promise<void>;
   onCancelEdit: () => void;
 }) {
   const editing = initial !== null;
@@ -822,6 +835,15 @@ function EntryForm({ accounts, initial, onSubmit, onSaveEdit, onCancelEdit }: {
             else void onSubmit(fields);
           }}>
           {editing ? 'この回を更新する' : '登録する'}</button>
+        {editing && (
+          <button className="btn danger wide" style={{ marginTop: 10 }}
+            onClick={() => {
+              if (window.confirm(`「${initial.name}」（${initial.scheduledDate}・${yen(initial.amountYen)}）を削除しますか？この回だけが消え、定期ルール自体は残ります。`)) {
+                void onDeleteEdit(initial);
+              }
+            }}>
+            この回を削除する</button>
+        )}
       </section>
     </>
   );

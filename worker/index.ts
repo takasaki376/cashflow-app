@@ -188,7 +188,8 @@ app.put('/api/transactions/:id', async (c) => {
   return c.json({ ok: true });
 });
 app.delete('/api/transactions/:id', async (c) => {
-  await run(c.env.DB, "UPDATE transactions SET deleted_at=datetime('now') WHERE id=?", c.req.param('id'));
+  await run(c.env.DB,
+    "UPDATE transactions SET deleted_at=datetime('now'), is_overridden=1 WHERE id=?", c.req.param('id'));
   return c.json({ ok: true });
 });
 
@@ -260,6 +261,10 @@ async function generateForRule(
   const occurrences = generateOccurrences(rule, horizon, await loadCalendar(env));
   const existing = (await all(env.DB,
     'SELECT * FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NULL', ruleId)).map(mapTx);
+  // Rows the user deleted by hand stay deleted: never regenerate that occurrence.
+  const deletedIndexes = new Set((await all(env.DB,
+    'SELECT occurrence_index FROM transactions WHERE recurrence_rule_id=? AND deleted_at IS NOT NULL AND is_overridden=1',
+    ruleId)).map((r) => Number(r.occurrence_index)));
   // With fromDate, only rows whose nominal date is on/after it are recreated;
   // earlier rows (even future ones) are left completely untouched.
   const { recreate, protect } = planRegeneration(existing, today(), fromDate);
@@ -269,7 +274,7 @@ async function generateForRule(
   let created = 0;
   for (const occ of occurrences) {
     if (fromDate && occ.nominalDate < fromDate) continue;
-    if (protectedIndexes.has(occ.occurrenceIndex)) continue;
+    if (protectedIndexes.has(occ.occurrenceIndex) || deletedIndexes.has(occ.occurrenceIndex)) continue;
     const t = occurrenceToTransaction(rule, occ, newId());
     statements.push(env.DB.prepare(
       `INSERT INTO transactions (id,kind,scheduled_date,nominal_date,account_id,from_account_id,to_account_id,

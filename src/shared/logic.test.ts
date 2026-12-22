@@ -162,6 +162,12 @@ describe('recurrence materialization', () => {
     expect(april?.scheduledDate).toBe('2027-04-23'); // Sunday -> Friday
     expect(april?.amountYen).toBe(310_000);
   });
+  it('generates yearly occurrences for bonus payments', () => {
+    const annual = { ...rule, intervalMonths: 12, dayOfMonth: 27, startDate: '2027-01-27' as const,
+      businessDayAdjustment: 'next' as const };
+    const occ = generateOccurrences(annual, '2029-12-31');
+    expect(occ.map((o) => o.nominalDate)).toEqual(['2027-01-27', '2028-01-27', '2029-01-27']);
+  });
   it('stops at maxOccurrences (installments)', () => {
     const occ = generateOccurrences({ ...rule, maxOccurrences: 12 }, '2030-12-31');
     expect(occ.length).toBe(12);

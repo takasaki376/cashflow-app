@@ -972,7 +972,9 @@ function RulesView({ accounts, txs, demoMode, notify, onGenerated, onReplaceTxs,
             <span className="sub">
               {kindLabel(r.kind)}・{accountName(r.accountId ?? r.fromAccountId)}
               {r.kind === 'transfer' ? ` → ${accountName(r.toAccountId)}` : ''}
-              ・毎月{r.isMonthEnd ? '末日' : `${r.dayOfMonth}日`}（{adjustLabel(r)}）
+              ・{r.intervalMonths === 12
+                ? `毎年${Number(r.startDate.slice(5, 7))}月${r.isMonthEnd ? '末日' : `${r.dayOfMonth}日`}`
+                : `毎月${r.isMonthEnd ? '末日' : `${r.dayOfMonth}日`}`}（{adjustLabel(r)}）
               ・{r.startDate}開始
               {r.maxOccurrences ? `・全${r.maxOccurrences}回` : ''}
               {r.endDate ? `・${r.endDate}終了` : ''}
@@ -1004,6 +1006,7 @@ function RuleEdit({ rule, accounts, demoMode, notify, onReload }: {
   const [startDate, setStartDate] = useState(rule.startDate);
   const [maxOccurrences, setMaxOccurrences] = useState(rule.maxOccurrences ? String(rule.maxOccurrences) : '');
   const [defaultStatus, setDefaultStatus] = useState<'forecast' | 'confirmed'>(rule.defaultStatus === 'confirmed' ? 'confirmed' : 'forecast');
+  const [intervalMonths, setIntervalMonths] = useState(rule.intervalMonths === 12 ? 12 : 1);
   const [preview, setPreview] = useState<{
     changedCount: number; protectedCount: number; recreatedCount: number;
     changes: { oldDate: string; newDate: string }[];
@@ -1011,7 +1014,7 @@ function RuleEdit({ rule, accounts, demoMode, notify, onReload }: {
   const body = {
     name, kind, accountId, fromAccountId, toAccountId,
     dayOfMonth: Number(dayOfMonth), businessDayAdjustment: adjustment,
-    startDate, maxOccurrences: maxOccurrences === '' ? null : Number(maxOccurrences), defaultStatus,
+    startDate, maxOccurrences: maxOccurrences === '' ? null : Number(maxOccurrences), defaultStatus, intervalMonths,
   };
   const valid = Boolean(name.trim()) && Number(dayOfMonth) >= 1 && Number(dayOfMonth) <= 31
     && /^\d{4}-\d{2}-\d{2}$/.test(startDate)
@@ -1045,7 +1048,12 @@ function RuleEdit({ rule, accounts, demoMode, notify, onReload }: {
             {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
           </select></div>
       )}
-      <div className="field"><label>発生日（毎月○日、31日は月末）</label>
+      <div className="field"><label>頻度</label>
+        <select value={intervalMonths} onChange={(e) => { setIntervalMonths(Number(e.target.value)); touch(); }}>
+          <option value={1}>毎月</option>
+          <option value={12}>毎年（開始日の月）</option>
+        </select></div>
+      <div className="field"><label>{intervalMonths === 12 ? '発生日（毎年、開始日の月の○日。31日は月末）' : '発生日（毎月○日、31日は月末）'}</label>
         <input inputMode="numeric" value={dayOfMonth} onChange={(e) => { setDayOfMonth(e.target.value); touch(); }} /></div>
       <div className="field"><label>休日ずれ</label>
         <select value={adjustment} onChange={(e) => { setAdjustment(e.target.value as RecurrenceRule['businessDayAdjustment']); touch(); }}>
@@ -1099,6 +1107,7 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
   const [maxOccurrences, setMaxOccurrences] = useState('');
   const [isCard, setIsCard] = useState(false);
   const [defaultStatus, setDefaultStatus] = useState<'forecast' | 'confirmed'>('forecast');
+  const [intervalMonths, setIntervalMonths] = useState(1);
   const [closingDay, setClosingDay] = useState('15');
   const [paymentOffset, setPaymentOffset] = useState('1');
   const cardMode = kind === 'expense' && isCard;
@@ -1122,7 +1131,17 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
           </label></div>
         )}
         <div className="field"><label>{cardMode ? '利用予定額（毎月の支払い見込み）' : '金額'}</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
-        <div className="field"><label>{cardMode ? '支払日（毎月）' : '毎月の発生日'}</label><input inputMode="numeric" value={day} onChange={(e) => setDay(e.target.value)} /></div>
+        {!cardMode && (
+          <div className="field"><label>頻度</label>
+            <select value={intervalMonths} onChange={(e) => setIntervalMonths(Number(e.target.value))}>
+              <option value={1}>毎月</option>
+              <option value={12}>毎年○月○日（ボーナス払いなど）</option>
+            </select></div>
+        )}
+        <div className="field"><label>{cardMode ? '支払日（毎月）' : intervalMonths === 12 ? '発生日（毎年、開始日の月の○日。31日は月末）' : '毎月の発生日'}</label><input inputMode="numeric" value={day} onChange={(e) => setDay(e.target.value)} /></div>
+        {intervalMonths === 12 && !cardMode && (
+          <p className="sub">開始日の月が毎年の発生月になります。例：開始日2027-01-27・発生日27日なら、毎年1月27日に発生します。金額はその回に上乗せする分だけを入れてください。</p>
+        )}
         {cardMode && (
           <>
             <div className="field"><label>締め日</label>
@@ -1150,7 +1169,7 @@ function RuleForm({ accounts, demoMode, notify, onGenerated, onReload }: {
         <div className="field"><label>全回数（分割支払いのみ、任意）</label><input inputMode="numeric" value={maxOccurrences} onChange={(e) => setMaxOccurrences(e.target.value)} /></div>
         <button className="btn wide" disabled={!name || !amount || !accountId || (cardMode && !closingDay)} onClick={async () => {
           const rule = {
-            id: `local-rule-${Date.now()}`, name, kind, accountId, intervalMonths: 1,
+            id: `local-rule-${Date.now()}`, name, kind, accountId, intervalMonths: cardMode ? 1 : intervalMonths,
             dayOfMonth: Number(day), startDate, businessDayAdjustment: adjustment,
             defaultStatus, isActive: true,
             maxOccurrences: maxOccurrences ? Number(maxOccurrences) : undefined,

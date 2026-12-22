@@ -320,6 +320,7 @@ function parseRuleUpdate(b: Record<string, unknown>): Partial<RecurrenceRule> | 
   const startDate = typeof b.startDate === 'string' ? b.startDate : '';
   const adjustment = b.businessDayAdjustment;
   const defaultStatus = b.defaultStatus === 'confirmed' ? 'confirmed' : 'forecast';
+  const intervalMonths = b.intervalMonths === 12 ? 12 : 1;
   const maxOccurrences = b.maxOccurrences === null || b.maxOccurrences === undefined || b.maxOccurrences === ''
     ? undefined : Number(b.maxOccurrences);
   if (!name) return null;
@@ -330,7 +331,7 @@ function parseRuleUpdate(b: Record<string, unknown>): Partial<RecurrenceRule> | 
   if (maxOccurrences !== undefined && (!Number.isInteger(maxOccurrences) || maxOccurrences < 1)) return null;
   return {
     name, kind, dayOfMonth, isMonthEnd: dayOfMonth === 31, startDate,
-    businessDayAdjustment: adjustment, maxOccurrences, defaultStatus,
+    businessDayAdjustment: adjustment, maxOccurrences, defaultStatus, intervalMonths,
     accountId: typeof b.accountId === 'string' && b.accountId ? b.accountId : undefined,
     fromAccountId: typeof b.fromAccountId === 'string' && b.fromAccountId ? b.fromAccountId : undefined,
     toAccountId: typeof b.toAccountId === 'string' && b.toAccountId ? b.toAccountId : undefined,
@@ -372,14 +373,15 @@ app.put('/api/recurrence-rules/:id', async (c) => {
   const preview = await ruleUpdatePreview(c.env, rule, update);
   await run(c.env.DB,
     `UPDATE recurrence_rules SET name=?,kind=?,account_id=?,from_account_id=?,to_account_id=?,
-      day_of_month=?,is_month_end=?,start_date=?,max_occurrences=?,business_day_adjustment=?
+      day_of_month=?,is_month_end=?,start_date=?,max_occurrences=?,business_day_adjustment=?,interval_months=?
      WHERE id=?`,
     update.name, update.kind,
     update.kind === 'transfer' ? null : (update.accountId ?? rule.accountId ?? null),
     update.kind === 'transfer' ? (update.fromAccountId ?? rule.fromAccountId ?? null) : null,
     update.kind === 'transfer' ? (update.toAccountId ?? rule.toAccountId ?? null) : null,
     update.dayOfMonth, update.isMonthEnd ? 1 : 0, update.startDate,
-    update.maxOccurrences ?? null, update.businessDayAdjustment, rule.id);
+    update.maxOccurrences ?? null, update.businessDayAdjustment,
+    update.intervalMonths ?? rule.intervalMonths, rule.id);
   await setRuleDefaultStatus(c.env, rule.id, update.defaultStatus ?? rule.defaultStatus);
   if ((update.defaultStatus ?? rule.defaultStatus) === 'forecast' && rule.defaultStatus === 'confirmed') {
     // Downgrading 確定→未確定: rule-generated future rows that were never

@@ -150,7 +150,7 @@ export default function App() {
         <div className="brand">キャッシュフロー</div>
         <nav>
           {NAV.map((n) => (
-            <button key={n.id} className={view === n.id ? 'on' : ''} onClick={() => { if (n.id === 'entry') setEditingTx(null); setView(n.id); }}>
+            <button key={n.id} className={view === n.id ? 'on' : ''} onClick={() => { if (n.id === 'entry' || n.id === 'transfer') setEditingTx(null); setView(n.id); }}>
               {n.label}{n.id === 'notice' && unread > 0 ? `（${unread}）` : ''}
             </button>
           ))}
@@ -212,7 +212,7 @@ export default function App() {
 
         {view === 'daily' && <DailyView accounts={accounts} txs={txs} demoMode={demoMode} ym={dailyYm} setYm={setDailyYm}
             goTransfer={() => setView('transfer')}
-            onEdit={(t) => { setEditingTx(t); setView('entry'); }} />}
+            onEdit={(t) => { setEditingTx(t); setView(t.kind === 'transfer' ? 'transfer' : 'entry'); }} />}
         {view === 'monthly' && (
           <>
             <header className="top"><div><h1>36か月見込み</h1><div className="sub">月別表示は日別予定の集計です</div></div></header>
@@ -248,7 +248,10 @@ export default function App() {
           </>
         )}
 
-        {view === 'transfer' && <TransferForm accounts={accounts} txs={txs} onSubmit={addTransaction} />}
+        {view === 'transfer' && <TransferForm key={editingTx?.id ?? 'new'} accounts={accounts} txs={txs}
+            initial={editingTx?.kind === 'transfer' ? editingTx : null}
+            onSubmit={addTransaction} onSaveEdit={saveEditedTransaction} onDeleteEdit={deleteEditedTransaction}
+            onCancelEdit={() => { setEditingTx(null); setView('daily'); }} />}
         {view === 'entry' && <EntryForm key={editingTx?.id ?? 'new'} accounts={accounts} initial={editingTx}
             onSubmit={addTransaction} onSaveEdit={saveEditedTransaction} onDeleteEdit={deleteEditedTransaction}
             onCancelEdit={() => { setEditingTx(null); setView('daily'); }} />}
@@ -425,7 +428,9 @@ function DailyView({ accounts, txs, demoMode, ym, setYm, goTransfer, onEdit }: {
                         {cell.items.map(({ tx, amountYen }) => (
                           <button key={tx.id} className="tx-popover-item" title="クリックして金額・状態を編集"
                             onClick={() => onEdit(tx)}>
-                            <span>{tx.name}{tx.status === 'confirmed' ? '（確定）' : tx.status === 'actual' ? '（実績）' : ''}</span>
+                            <span>{tx.kind === 'transfer'
+                              ? `振替${amountYen < 0 ? '→' : '←'}${accounts.find((a) => a.id === (amountYen < 0 ? tx.toAccountId : tx.fromAccountId))?.name ?? ''}`
+                              : tx.name}{tx.status === 'confirmed' ? '（確定）' : tx.status === 'actual' ? '（実績）' : ''}</span>
                             <b>{signed(amountYen)}</b>
                           </button>
                         ))}
@@ -725,18 +730,33 @@ function ApiCardView({ notify, goRules, onChanged }: {
   );
 }
 
-function TransferForm({ accounts, txs, onSubmit }: { accounts: Account[]; txs: Transaction[]; onSubmit: (t: Omit<Transaction, 'id'>) => Promise<void> }) {
-  const [from, setFrom] = useState(accounts[0]?.id);
-  const [to, setTo] = useState(accounts[1]?.id ?? accounts[0]?.id);
-  const [amount, setAmount] = useState('50000');
-  const [date, setDate] = useState(todayIso());
-  const [note, setNote] = useState('');
+function TransferForm({ accounts, txs, initial, onSubmit, onSaveEdit, onDeleteEdit, onCancelEdit }: {
+  accounts: Account[]; txs: Transaction[]; initial: Transaction | null;
+  onSubmit: (t: Omit<Transaction, 'id'>) => Promise<void>;
+  onSaveEdit: (t: Transaction) => Promise<void>;
+  onDeleteEdit: (t: Transaction) => Promise<void>;
+  onCancelEdit: () => void;
+}) {
+  const editing = initial !== null;
+  const [from, setFrom] = useState(initial?.fromAccountId ?? accounts[0]?.id);
+  const [to, setTo] = useState(initial?.toAccountId ?? accounts[1]?.id ?? accounts[0]?.id);
+  const [amount, setAmount] = useState(initial ? String(initial.amountYen) : '50000');
+  const [date, setDate] = useState(initial?.scheduledDate ?? todayIso());
+  const [note, setNote] = useState(initial?.note ?? '');
+  const [status, setStatus] = useState<Transaction['status']>(initial?.status ?? 'forecast');
   const fromAccount = accounts.find((a) => a.id === from);
   const toAccount = accounts.find((a) => a.id === to);
   const amt = Number(amount) || 0;
   return (
     <>
-      <header className="top"><div><h1>振替入力</h1><div className="sub">口座間の資金移動を1件で登録し、両口座へ反映します</div></div></header>
+      <header className="top"><div>
+        <h1>{editing ? '振替の編集' : '振替入力'}</h1>
+        <div className="sub">{editing
+          ? '金額・振替日・状態を変更すると、振替元と振替先の両方へ反映されます。'
+          : '口座間の資金移動を1件で登録し、両口座へ反映します'}</div>
+      </div>
+      {editing && <button className="btn ghost" onClick={onCancelEdit}>← 日別残高に戻る</button>}
+      </header>
       <section className="grid g2">
         <div className="card">
           <div className="field"><label>振替元口座</label>
@@ -750,9 +770,30 @@ function TransferForm({ accounts, txs, onSubmit }: { accounts: Account[]; txs: T
           <div className="field"><label>金額</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
           <div className="field"><label>振替日</label><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
           <div className="field"><label>メモ</label><input value={note} onChange={(e) => setNote(e.target.value)} placeholder="例：引き落とし前の補充" /></div>
+          <div className="field"><label>状態</label>
+            <select value={status} onChange={(e) => setStatus(e.target.value as Transaction['status'])}>
+              <option value="estimate">概算</option><option value="forecast">見込み</option>
+              <option value="confirmed">確定</option><option value="actual">実績</option>
+            </select></div>
           <button className="btn wide" disabled={!from || !to || from === to || amt <= 0}
-            onClick={() => onSubmit({ kind: 'transfer', fromAccountId: from, toAccountId: to, amountYen: amt, scheduledDate: date, name: '振替', note, status: 'forecast' })}>
-            振替予定を登録する</button>
+            onClick={() => {
+              const fields = {
+                kind: 'transfer' as const, fromAccountId: from, toAccountId: to,
+                amountYen: amt, scheduledDate: date, name: initial?.name ?? '振替', note, status,
+              };
+              if (editing) void onSaveEdit({ ...initial, ...fields, accountId: undefined, isOverridden: true });
+              else void onSubmit(fields);
+            }}>
+            {editing ? '振替を更新する' : '振替予定を登録する'}</button>
+          {editing && (
+            <button className="btn danger wide" style={{ marginTop: 10 }}
+              onClick={() => {
+                if (window.confirm(`振替（${initial.scheduledDate}・${yen(initial.amountYen)}）を削除しますか？両口座から消えます。`)) {
+                  void onDeleteEdit(initial);
+                }
+              }}>
+              この振替を削除する</button>
+          )}
           {from === to && <p className="sub">振替元と振替先は別の口座を選んでください。</p>}
         </div>
         <div className="card"><h2>登録後の残高見込み</h2>

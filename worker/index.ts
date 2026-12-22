@@ -893,6 +893,21 @@ app.post('/api/card-usage/bulk-import', async (c) => {
   return c.json({ imported: preview.accepted.length, skippedDuplicates: preview.duplicates.length });
 });
 
+// ---------- dismissed shortage warnings ----------
+app.get('/api/dismissed-shortages', async (c) =>
+  c.json(await all(c.env.DB, 'SELECT account_id, ym FROM dismissed_shortages')));
+app.post('/api/dismissed-shortages', async (c) => {
+  const b: { accountId?: string; ym?: string } = await c.req.json().catch(() => ({}));
+  if (!b.accountId || !/^\d{4}-\d{2}$/.test(b.ym ?? '')) return c.json({ error: 'invalid' }, 400);
+  await run(c.env.DB,
+    'INSERT OR IGNORE INTO dismissed_shortages (account_id, ym) VALUES (?,?)', b.accountId, b.ym);
+  return c.json({ ok: true });
+});
+app.delete('/api/dismissed-shortages', async (c) => {
+  await run(c.env.DB, 'DELETE FROM dismissed_shortages');
+  return c.json({ ok: true });
+});
+
 // ---------- notifications ----------
 app.get('/api/notifications', async (c) =>
   c.json(await all(c.env.DB, 'SELECT * FROM notifications ORDER BY created_at DESC LIMIT 100')));

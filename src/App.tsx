@@ -37,6 +37,7 @@ export default function App() {
   const [view, setView] = useState<View>('home');
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [dailyYm, setDailyYm] = useState(todayIso().slice(0, 7));
+  const [dismissedShortages, setDismissedShortages] = useState<{ accountId: string; ym: string }[]>([]);
   const [showMoreNav, setShowMoreNav] = useState(false);
   const [demoMode, setDemoMode] = useState(true);
   const [accounts, setAccounts] = useState<Account[]>(demoAccounts);
@@ -91,16 +92,21 @@ export default function App() {
         await loadReference().catch(() => { /* keep demo list */ });
         const notifs = await apiGet<{ id: string; title: string; body: string; created_at: string; is_read: number }[]>('/api/notifications').catch(() => []);
         setNotifications(notifs.map((n) => ({ id: n.id, title: n.title, body: n.body, createdAt: n.created_at, isRead: n.is_read === 1 })));
+        const dismissed = await apiGet<{ account_id: string; ym: string }[]>('/api/dismissed-shortages').catch(() => []);
+        setDismissedShortages(dismissed.map((d) => ({ accountId: d.account_id, ym: d.ym })));
       } catch { /* demo mode */ }
     })();
   }, []);
 
   const unread = notifications.filter((n) => !n.isRead).length;
   const horizon = addMonths(todayIso(), 36);
-  const shortages = useMemo(
+  const allShortages = useMemo(
     () => accounts.map((a) => ({ account: a, shortage: findShortage(a, txs, horizon) })).filter((s) => s.shortage),
     [accounts, txs, horizon],
   );
+  const shortages = allShortages.filter(({ account, shortage }) => shortage
+    && !dismissedShortages.some((d) => d.accountId === account.id && d.ym === shortage.firstBelowDate.slice(0, 7)));
+  const dismissedCount = allShortages.length - shortages.length;
   const monthly = useMemo(() => monthlySummaries(accounts, txs, todayIso().slice(0, 7), 36), [accounts, txs]);
   const cardSummary = demoMode
     ? summarizeCycle(demoCard.plannedYen, usage)
@@ -185,9 +191,26 @@ export default function App() {
             {shortages.map(({ account, shortage }) => shortage && (
               <div key={account.id} className="card warn">
                 {shortage.firstBelowDate} に {account.name} が最低残高を下回る見込みです。不足額は約{yen(shortage.shortageYen)}です。
-                <button className="link" onClick={() => setView('transfer')}>振替を入力する</button>
+                <div>
+                  <button className="link" onClick={() => setView('transfer')}>振替を入力する</button>
+                  {'　'}
+                  <button className="link" onClick={async () => {
+                    const ym = shortage.firstBelowDate.slice(0, 7);
+                    if (!demoMode) await apiSend('/api/dismissed-shortages', 'POST', { accountId: account.id, ym });
+                    setDismissedShortages((prev) => [...prev, { accountId: account.id, ym }]);
+                    setMessage(`${account.name}の${ym}の不足警告を確認済みにしました。この月は表示しません。`);
+                  }}>確認済みにする（この月は表示しない）</button>
+                </div>
               </div>
             ))}
+            {dismissedCount > 0 && (
+              <p className="sub">確認済みの不足警告が{dismissedCount}件あります。
+                <button className="link" onClick={async () => {
+                  if (!demoMode) await apiSend('/api/dismissed-shortages', 'DELETE');
+                  setDismissedShortages([]);
+                }}>再表示する</button>
+              </p>
+            )}
             <section className="grid g2">
               <div className="card"><h2>月末残高の推移</h2><BalanceChart values={monthly.map((m) => m.endBalanceYen)} /></div>
               <div className="card"><h2>口座別残高</h2>

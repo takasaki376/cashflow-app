@@ -36,6 +36,8 @@ const NAV: { id: View; label: string }[] = [
 export default function App() {
   const [view, setView] = useState<View>('home');
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [dailyYm, setDailyYm] = useState(todayIso().slice(0, 7));
+  const [dailyAccountId, setDailyAccountId] = useState<string | undefined>(undefined);
   const [showMoreNav, setShowMoreNav] = useState(false);
   const [demoMode, setDemoMode] = useState(true);
   const [accounts, setAccounts] = useState<Account[]>(demoAccounts);
@@ -197,7 +199,9 @@ export default function App() {
           </>
         )}
 
-        {view === 'daily' && <DailyView accounts={accounts} txs={txs} goTransfer={() => setView('transfer')}
+        {view === 'daily' && <DailyView accounts={accounts} txs={txs} ym={dailyYm} setYm={setDailyYm}
+            accountId={dailyAccountId} setAccountId={setDailyAccountId}
+            goTransfer={() => setView('transfer')}
             onEdit={(t) => { setEditingTx(t); setView('entry'); }} />}
         {view === 'monthly' && (
           <>
@@ -320,9 +324,11 @@ function BalanceChart({ values }: { values: number[] }) {
   );
 }
 
-function DailyView({ accounts, txs, goTransfer, onEdit }: { accounts: Account[]; txs: Transaction[]; goTransfer: () => void; onEdit: (t: Transaction) => void }) {
-  const [accountId, setAccountId] = useState(accounts[0]?.id);
-  const [ym, setYm] = useState(todayIso().slice(0, 7));
+function DailyView({ accounts, txs, ym, setYm, accountId, setAccountId, goTransfer, onEdit }: {
+  accounts: Account[]; txs: Transaction[]; ym: string; setYm: (v: string) => void;
+  accountId: string | undefined; setAccountId: (v: string) => void;
+  goTransfer: () => void; onEdit: (t: Transaction) => void;
+}) {
   const account = accounts.find((a) => a.id === accountId) ?? accounts[0];
   const rows = useMemo(() => {
     if (!account) return [];

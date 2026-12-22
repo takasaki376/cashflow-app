@@ -35,6 +35,7 @@ const NAV: { id: View; label: string }[] = [
 
 export default function App() {
   const [view, setView] = useState<View>('home');
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [showMoreNav, setShowMoreNav] = useState(false);
   const [demoMode, setDemoMode] = useState(true);
   const [accounts, setAccounts] = useState<Account[]>(demoAccounts);
@@ -118,13 +119,25 @@ export default function App() {
     setMessage('登録しました。日別・月別・口座別へ自動反映されます。');
   }
 
+  async function saveEditedTransaction(t: Transaction) {
+    if (!demoMode) {
+      await apiSend(`/api/transactions/${t.id}`, 'PUT', t);
+      await reloadTxsAndCards();
+    } else {
+      setTxs((prev) => prev.map((x) => x.id === t.id ? { ...t, isOverridden: true } : x));
+    }
+    setEditingTx(null);
+    setView('daily');
+    setMessage(`「${t.name}」を更新しました。この回だけの変更として保護され、定期ルールの再生成でも上書きされません。`);
+  }
+
   return (
     <div className="layout">
       <aside className="sidebar">
         <div className="brand">キャッシュフロー</div>
         <nav>
           {NAV.map((n) => (
-            <button key={n.id} className={view === n.id ? 'on' : ''} onClick={() => setView(n.id)}>
+            <button key={n.id} className={view === n.id ? 'on' : ''} onClick={() => { if (n.id === 'entry') setEditingTx(null); setView(n.id); }}>
               {n.label}{n.id === 'notice' && unread > 0 ? `（${unread}）` : ''}
             </button>
           ))}
@@ -184,7 +197,8 @@ export default function App() {
           </>
         )}
 
-        {view === 'daily' && <DailyView accounts={accounts} txs={txs} goTransfer={() => setView('transfer')} />}
+        {view === 'daily' && <DailyView accounts={accounts} txs={txs} goTransfer={() => setView('transfer')}
+            onEdit={(t) => { setEditingTx(t); setView('entry'); }} />}
         {view === 'monthly' && (
           <>
             <header className="top"><div><h1>36か月見込み</h1><div className="sub">月別表示は日別予定の集計です</div></div></header>
@@ -221,7 +235,9 @@ export default function App() {
         )}
 
         {view === 'transfer' && <TransferForm accounts={accounts} txs={txs} onSubmit={addTransaction} />}
-        {view === 'entry' && <EntryForm accounts={accounts} onSubmit={addTransaction} />}
+        {view === 'entry' && <EntryForm key={editingTx?.id ?? 'new'} accounts={accounts} initial={editingTx}
+            onSubmit={addTransaction} onSaveEdit={saveEditedTransaction}
+            onCancelEdit={() => { setEditingTx(null); setView('daily'); }} />}
         {view === 'rules' && (
           <RulesView accounts={accounts} txs={txs} demoMode={demoMode} notify={setMessage}
             onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])}
@@ -304,24 +320,24 @@ function BalanceChart({ values }: { values: number[] }) {
   );
 }
 
-function DailyView({ accounts, txs, goTransfer }: { accounts: Account[]; txs: Transaction[]; goTransfer: () => void }) {
+function DailyView({ accounts, txs, goTransfer, onEdit }: { accounts: Account[]; txs: Transaction[]; goTransfer: () => void; onEdit: (t: Transaction) => void }) {
   const [accountId, setAccountId] = useState(accounts[0]?.id);
   const [ym, setYm] = useState(todayIso().slice(0, 7));
   const account = accounts.find((a) => a.id === accountId) ?? accounts[0];
   const rows = useMemo(() => {
     if (!account) return [];
     const daily = dailyBalances(account, txs, monthEnd(ym)).filter((d) => d.date.startsWith(ym));
-    const names = new Map<string, string[]>();
+    const items = new Map<string, { tx: Transaction; amountYen: number }[]>();
     for (const t of txs) {
       for (const m of expandMovements([t])) {
         if (m.accountId === account.id) {
-          const list = names.get(m.date) ?? [];
-          list.push(`${t.name} ${signed(m.amountYen)}`);
-          names.set(m.date, list);
+          const list = items.get(m.date) ?? [];
+          list.push({ tx: t, amountYen: m.amountYen });
+          items.set(m.date, list);
         }
       }
     }
-    return daily.map((d) => ({ ...d, label: names.get(d.date)?.join(' / ') ?? '—' }));
+    return daily.map((d) => ({ ...d, items: items.get(d.date) ?? [] }));
   }, [account, txs, ym]);
   if (!account) return null;
   return (
@@ -340,18 +356,30 @@ function DailyView({ accounts, txs, goTransfer }: { accounts: Account[]; txs: Tr
       <section className="card daily-table table-wrap"><table>
         <thead><tr><th>日付</th><th>入出金</th><th>残高</th></tr></thead>
         <tbody>{rows.map((r) => (
-          <tr key={r.date}><td>{r.date}</td><td>{r.label}</td><td><b>{yen(r.balanceYen)}</b></td></tr>
+          <tr key={r.date}><td>{r.date}</td>
+            <td>{r.items.length === 0 ? '—' : r.items.map(({ tx, amountYen }, i) => (
+              <span key={tx.id}>{i > 0 && ' / '}
+                <button className="tx-link" title="クリックして金額・状態を編集" onClick={() => onEdit(tx)}>
+                  {tx.name} {signed(amountYen)}{tx.status === 'confirmed' ? '（確定）' : tx.status === 'actual' ? '（実績）' : ''}
+                </button></span>
+            ))}</td>
+            <td><b>{yen(r.balanceYen)}</b></td></tr>
         ))}</tbody>
       </table></section>
       <section className="card daily-list">
         {rows.map((r) => (
           <div key={r.date} className="daily-row">
             <div className="row"><b>{r.date}</b><span className="sub">残高</span></div>
-            <div className="row"><span className="daily-label">{r.label}</span><b className="amt">{yen(r.balanceYen)}</b></div>
+            <div className="row"><span className="daily-label">{r.items.length === 0 ? '—' : r.items.map(({ tx, amountYen }, i) => (
+              <span key={tx.id}>{i > 0 && ' / '}
+                <button className="tx-link" onClick={() => onEdit(tx)}>
+                  {tx.name} {signed(amountYen)}{tx.status === 'confirmed' ? '（確定）' : tx.status === 'actual' ? '（実績）' : ''}
+                </button></span>
+            ))}</span><b className="amt">{yen(r.balanceYen)}</b></div>
           </div>
         ))}
       </section>
-      <p className="sub">休日に当たる予定は、項目ごとの設定で前営業日・翌営業日へずらして表示します。</p>
+      <p className="sub">休日に当たる予定は、項目ごとの設定で前営業日・翌営業日へずらして表示します。名称・金額をクリックすると、その回の金額と状態（確定・実績など）を編集できます。</p>
     </>
   );
 }
@@ -674,25 +702,54 @@ function TransferForm({ accounts, txs, onSubmit }: { accounts: Account[]; txs: T
   );
 }
 
-function EntryForm({ accounts, onSubmit }: { accounts: Account[]; onSubmit: (t: Omit<Transaction, 'id'>) => Promise<void> }) {
-  const [kind, setKind] = useState<'income' | 'expense'>('expense');
-  const [accountId, setAccountId] = useState(accounts[0]?.id);
-  const [name, setName] = useState('');
-  const [amount, setAmount] = useState('');
-  const [date, setDate] = useState(todayIso());
-  const [status, setStatus] = useState<Transaction['status']>('forecast');
+function EntryForm({ accounts, initial, onSubmit, onSaveEdit, onCancelEdit }: {
+  accounts: Account[]; initial: Transaction | null;
+  onSubmit: (t: Omit<Transaction, 'id'>) => Promise<void>;
+  onSaveEdit: (t: Transaction) => Promise<void>;
+  onCancelEdit: () => void;
+}) {
+  const editing = initial !== null;
+  const [kind, setKind] = useState<Transaction['kind']>(initial?.kind ?? 'expense');
+  const [accountId, setAccountId] = useState(initial?.accountId ?? accounts[0]?.id);
+  const [fromAccountId, setFromAccountId] = useState(initial?.fromAccountId ?? accounts[0]?.id);
+  const [toAccountId, setToAccountId] = useState(initial?.toAccountId ?? accounts[1]?.id ?? accounts[0]?.id);
+  const [name, setName] = useState(initial?.name ?? '');
+  const [amount, setAmount] = useState(initial ? String(initial.amountYen) : '');
+  const [date, setDate] = useState(initial?.scheduledDate ?? todayIso());
+  const [status, setStatus] = useState<Transaction['status']>(initial?.status ?? 'forecast');
+  const valid = Boolean(name.trim()) && Number(amount) > 0
+    && (kind === 'transfer' ? Boolean(fromAccountId && toAccountId && fromAccountId !== toAccountId) : Boolean(accountId));
   return (
     <>
-      <header className="top"><div><h1>入出金入力</h1><div className="sub">単発の収入・支出予定を登録します</div></div></header>
+      <header className="top"><div>
+        <h1>{editing ? '入出金の編集' : '入出金入力'}</h1>
+        <div className="sub">{editing
+          ? 'この回だけ金額・日付・状態を変更します。確定金額が分かったら状態を「確定」や「実績」にしてください。年末調整などで見込みを増やす場合もここで変更できます。'
+          : '単発の収入・支出予定を登録します'}</div>
+      </div>
+      {editing && <button className="btn ghost" onClick={onCancelEdit}>← 日別残高に戻る</button>}
+      </header>
       <section className="card narrow">
         <div className="field"><label>種別</label>
-          <select value={kind} onChange={(e) => setKind(e.target.value as 'income' | 'expense')}>
+          <select value={kind} onChange={(e) => setKind(e.target.value as Transaction['kind'])}>
             <option value="expense">支出</option><option value="income">収入</option>
+            {editing && <option value="transfer">振替</option>}
           </select></div>
-        <div className="field"><label>口座</label>
-          <select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
-            {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-          </select></div>
+        {kind === 'transfer' ? (<>
+          <div className="field"><label>振替元口座</label>
+            <select value={fromAccountId} onChange={(e) => setFromAccountId(e.target.value)}>
+              {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select></div>
+          <div className="field"><label>振替先口座</label>
+            <select value={toAccountId} onChange={(e) => setToAccountId(e.target.value)}>
+              {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select></div>
+        </>) : (
+          <div className="field"><label>口座</label>
+            <select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+              {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select></div>
+        )}
         <div className="field"><label>名前</label><input value={name} onChange={(e) => setName(e.target.value)} placeholder="例：固定資産税" /></div>
         <div className="field"><label>金額</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="例：45000" /></div>
         <div className="field"><label>予定日</label><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
@@ -701,9 +758,18 @@ function EntryForm({ accounts, onSubmit }: { accounts: Account[]; onSubmit: (t: 
             <option value="estimate">概算</option><option value="forecast">見込み</option>
             <option value="confirmed">確定</option><option value="actual">実績</option>
           </select></div>
-        <button className="btn wide" disabled={!name || !amount || !accountId}
-          onClick={() => onSubmit({ kind, accountId, name, amountYen: Number(amount), scheduledDate: date, status })}>
-          登録する</button>
+        <button className="btn wide" disabled={!valid}
+          onClick={() => {
+            const fields = {
+              kind, name, amountYen: Number(amount), scheduledDate: date, status,
+              accountId: kind === 'transfer' ? undefined : accountId,
+              fromAccountId: kind === 'transfer' ? fromAccountId : undefined,
+              toAccountId: kind === 'transfer' ? toAccountId : undefined,
+            };
+            if (editing) void onSaveEdit({ ...initial, ...fields, isOverridden: true });
+            else void onSubmit(fields);
+          }}>
+          {editing ? 'この回を更新する' : '登録する'}</button>
       </section>
     </>
   );

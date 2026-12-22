@@ -37,7 +37,6 @@ export default function App() {
   const [view, setView] = useState<View>('home');
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [dailyYm, setDailyYm] = useState(todayIso().slice(0, 7));
-  const [dailyAccountId, setDailyAccountId] = useState<string | undefined>(undefined);
   const [showMoreNav, setShowMoreNav] = useState(false);
   const [demoMode, setDemoMode] = useState(true);
   const [accounts, setAccounts] = useState<Account[]>(demoAccounts);
@@ -200,7 +199,6 @@ export default function App() {
         )}
 
         {view === 'daily' && <DailyView accounts={accounts} txs={txs} ym={dailyYm} setYm={setDailyYm}
-            accountId={dailyAccountId} setAccountId={setDailyAccountId}
             goTransfer={() => setView('transfer')}
             onEdit={(t) => { setEditingTx(t); setView('entry'); }} />}
         {view === 'monthly' && (
@@ -324,68 +322,100 @@ function BalanceChart({ values }: { values: number[] }) {
   );
 }
 
-function DailyView({ accounts, txs, ym, setYm, accountId, setAccountId, goTransfer, onEdit }: {
+function DailyView({ accounts, txs, ym, setYm, goTransfer, onEdit }: {
   accounts: Account[]; txs: Transaction[]; ym: string; setYm: (v: string) => void;
-  accountId: string | undefined; setAccountId: (v: string) => void;
   goTransfer: () => void; onEdit: (t: Transaction) => void;
 }) {
-  const account = accounts.find((a) => a.id === accountId) ?? accounts[0];
+  const [openKey, setOpenKey] = useState<string | null>(null);
   const rows = useMemo(() => {
-    if (!account) return [];
-    const daily = dailyBalances(account, txs, monthEnd(ym)).filter((d) => d.date.startsWith(ym));
-    const items = new Map<string, { tx: Transaction; amountYen: number }[]>();
-    for (const t of txs) {
-      for (const m of expandMovements([t])) {
-        if (m.accountId === account.id) {
-          const list = items.get(m.date) ?? [];
-          list.push({ tx: t, amountYen: m.amountYen });
-          items.set(m.date, list);
+    const perAccount = accounts.map((account) => {
+      const daily = dailyBalances(account, txs, monthEnd(ym)).filter((d) => d.date.startsWith(ym));
+      const items = new Map<string, { tx: Transaction; amountYen: number }[]>();
+      for (const t of txs) {
+        for (const m of expandMovements([t])) {
+          if (m.accountId === account.id) {
+            const list = items.get(m.date) ?? [];
+            list.push({ tx: t, amountYen: m.amountYen });
+            items.set(m.date, list);
+          }
         }
       }
-    }
-    return daily.map((d) => ({ ...d, items: items.get(d.date) ?? [] }));
-  }, [account, txs, ym]);
-  if (!account) return null;
+      return { account, daily, items };
+    });
+    const dates = perAccount[0]?.daily.map((d) => d.date) ?? [];
+    return dates.map((date, i) => ({
+      date,
+      cells: perAccount.map(({ account, daily, items }) => {
+        const dayItems = items.get(date) ?? [];
+        return {
+          account,
+          items: dayItems,
+          totalYen: dayItems.reduce((sum, x) => sum + x.amountYen, 0),
+          balanceYen: daily[i]?.balanceYen ?? 0,
+        };
+      }),
+    }));
+  }, [accounts, txs, ym]);
+  if (accounts.length === 0) return null;
   return (
     <>
-      <header className="top"><div><h1>日別残高</h1><div className="sub">{account.name}</div></div>
-        <select aria-label="口座" value={account.id} onChange={(e) => setAccountId(e.target.value)}>
-          {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-        </select>
-      </header>
+      <header className="top"><div><h1>日別残高</h1><div className="sub">全口座を横に並べて表示します</div></div></header>
       <div className="monthbar">
         <button className="btn ghost" onClick={() => setYm(addMonthsToYm(ym, -1))}>‹ 前月</button>
         <input aria-label="年月" type="month" value={ym} onChange={(e) => e.target.value && setYm(e.target.value)} />
         <button className="btn ghost" onClick={() => setYm(addMonthsToYm(ym, 1))}>翌月 ›</button>
         <button className="btn" onClick={goTransfer}>振替を入力</button>
       </div>
-      <section className="card daily-table table-wrap"><table>
-        <thead><tr><th>日付</th><th>入出金</th><th>残高</th></tr></thead>
+      <section className="card table-wrap daily-all"><table>
+        <thead>
+          <tr>
+            <th rowSpan={2} className="daily-date">日付</th>
+            {accounts.map((a) => <th key={a.id} colSpan={2}>{a.name}</th>)}
+          </tr>
+          <tr>
+            {accounts.map((a) => [
+              <th key={`${a.id}-flow`}>入出金</th>,
+              <th key={`${a.id}-bal`}>残高</th>,
+            ])}
+          </tr>
+        </thead>
         <tbody>{rows.map((r) => (
-          <tr key={r.date}><td>{r.date}</td>
-            <td>{r.items.length === 0 ? '—' : r.items.map(({ tx, amountYen }, i) => (
-              <span key={tx.id}>{i > 0 && ' / '}
-                <button className="tx-link" title="クリックして金額・状態を編集" onClick={() => onEdit(tx)}>
-                  {tx.name} {signed(amountYen)}{tx.status === 'confirmed' ? '（確定）' : tx.status === 'actual' ? '（実績）' : ''}
-                </button></span>
-            ))}</td>
-            <td><b>{yen(r.balanceYen)}</b></td></tr>
+          <tr key={r.date}>
+            <td className="daily-date">{r.date.slice(5)}</td>
+            {r.cells.map((cell) => {
+              const key = `${r.date}-${cell.account.id}`;
+              return [
+                <td key={`${key}-flow`} className="num-cell">
+                  {cell.items.length === 0 ? <span className="sub">—</span> : (
+                    <span className={`tx-total-wrap${openKey === key ? ' open' : ''}`}>
+                      <button className={`tx-total${cell.totalYen < 0 ? ' minus' : ' plus'}`}
+                        aria-label={`${cell.account.name} ${r.date}の内訳を表示`}
+                        onClick={() => setOpenKey(openKey === key ? null : key)}>
+                        {signed(cell.totalYen)}
+                      </button>
+                      <span className="tx-popover" role="tooltip">
+                        {cell.items.map(({ tx, amountYen }) => (
+                          <button key={tx.id} className="tx-popover-item" title="クリックして金額・状態を編集"
+                            onClick={() => onEdit(tx)}>
+                            <span>{tx.name}{tx.status === 'confirmed' ? '（確定）' : tx.status === 'actual' ? '（実績）' : ''}</span>
+                            <b>{signed(amountYen)}</b>
+                          </button>
+                        ))}
+                      </span>
+                    </span>
+                  )}
+                </td>,
+                <td key={`${key}-bal`} className="num-cell"><b>{yen(cell.balanceYen)}</b></td>,
+              ];
+            })}
+          </tr>
         ))}</tbody>
       </table></section>
-      <section className="card daily-list">
-        {rows.map((r) => (
-          <div key={r.date} className="daily-row">
-            <div className="row"><b>{r.date}</b><span className="sub">残高</span></div>
-            <div className="row"><span className="daily-label">{r.items.length === 0 ? '—' : r.items.map(({ tx, amountYen }, i) => (
-              <span key={tx.id}>{i > 0 && ' / '}
-                <button className="tx-link" onClick={() => onEdit(tx)}>
-                  {tx.name} {signed(amountYen)}{tx.status === 'confirmed' ? '（確定）' : tx.status === 'actual' ? '（実績）' : ''}
-                </button></span>
-            ))}</span><b className="amt">{yen(r.balanceYen)}</b></div>
-          </div>
-        ))}
-      </section>
-      <p className="sub">休日に当たる予定は、項目ごとの設定で前営業日・翌営業日へずらして表示します。名称・金額をクリックすると、その回の金額と状態（確定・実績など）を編集できます。</p>
+      <p className="sub">
+        入出金はその日の合計だけを表示します。金額にマウスを乗せる（スマホではタップする）と内訳が吹き出しで出て、
+        内訳をクリックするとその回の金額と状態（確定・実績など）を編集できます。
+        休日に当たる予定は、項目ごとの設定で前営業日・翌営業日へずらして表示します。
+      </p>
     </>
   );
 }

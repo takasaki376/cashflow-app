@@ -108,15 +108,29 @@ export function validateAccessClaims(
   config: AccessConfig,
   nowSec: number,
 ): boolean {
-  if (claims.iss !== `https://${config.teamDomain}`) return false;
+  return validateAccessClaimsDetailed(claims, config, nowSec) === null;
+}
+
+/**
+ * Same checks, returning a machine-readable reason for the first failure
+ * (null when valid). Reasons name the failing check only; they never carry
+ * configured or claimed values, so they are safe to return to the client
+ * for diagnosing a misconfigured deployment.
+ */
+export function validateAccessClaimsDetailed(
+  claims: AccessClaims,
+  config: AccessConfig,
+  nowSec: number,
+): string | null {
+  if (claims.iss !== `https://${config.teamDomain}`) return 'issuer_mismatch';
   const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  if (!audiences.includes(config.aud)) return false;
-  if (typeof claims.exp !== 'number' || claims.exp <= nowSec - CLOCK_SKEW_SEC) return false;
+  if (!audiences.includes(config.aud)) return 'audience_mismatch';
+  if (typeof claims.exp !== 'number' || claims.exp <= nowSec - CLOCK_SKEW_SEC) return 'token_expired';
   if (claims.nbf !== undefined
-    && (typeof claims.nbf !== 'number' || claims.nbf > nowSec + CLOCK_SKEW_SEC)) return false;
+    && (typeof claims.nbf !== 'number' || claims.nbf > nowSec + CLOCK_SKEW_SEC)) return 'token_not_yet_valid';
   if (typeof claims.email !== 'string'
-    || claims.email.toLowerCase() !== config.allowedEmail.toLowerCase()) return false;
-  return true;
+    || claims.email.toLowerCase() !== config.allowedEmail.toLowerCase()) return 'email_mismatch';
+  return null;
 }
 
 interface JwksCacheEntry { keys: JsonWebKey[]; fetchedAtMs: number }
@@ -150,11 +164,22 @@ export async function verifyAccessJwt(
   fetchFn: typeof fetch = fetch,
   nowSec: number = Math.floor(Date.now() / 1000),
 ): Promise<boolean> {
+  return (await verifyAccessJwtDetailed(token, config, fetchFn, nowSec)) === null;
+}
+
+/** Same verification, returning the failure reason (null when valid). */
+export async function verifyAccessJwtDetailed(
+  token: string,
+  config: AccessConfig,
+  fetchFn: typeof fetch = fetch,
+  nowSec: number = Math.floor(Date.now() / 1000),
+): Promise<string | null> {
   const parsed = parseJwt(token);
   if (!parsed || parsed.header.alg !== 'RS256' || typeof parsed.header.kid !== 'string') {
-    return false;
+    return 'malformed_token';
   }
-  if (!validateAccessClaims(parsed.claims, config, nowSec)) return false;
+  const claimReason = validateAccessClaimsDetailed(parsed.claims, config, nowSec);
+  if (claimReason) return claimReason;
   try {
     for (const forceRefresh of [false, true]) {
       const keys = await fetchJwks(config.teamDomain, fetchFn, forceRefresh);
@@ -163,14 +188,15 @@ export async function verifyAccessJwt(
       const key = await crypto.subtle.importKey(
         'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify'],
       );
-      return await crypto.subtle.verify(
+      const ok = await crypto.subtle.verify(
         'RSASSA-PKCS1-v1_5', key,
         parsed.signature as BufferSource,
         new TextEncoder().encode(parsed.signingInput),
       );
+      return ok ? null : 'signature_invalid';
     }
-    return false;
+    return 'unknown_signing_key';
   } catch {
-    return false;
+    return 'certs_unavailable';
   }
 }

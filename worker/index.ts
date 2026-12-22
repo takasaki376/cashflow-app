@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { all, first, newId, run, type Env } from './db';
-import { accessConfigFromEnv, extractAccessToken, verifyAccessJwt } from './access';
+import { accessConfigFromEnv, extractAccessToken, verifyAccessJwtDetailed } from './access';
 import {
   BusinessCalendar, JAPAN_HOLIDAY_RULES, addDays, addMonths, amountForDate, balanceOn,
   cycleDatesFor, findShortage, holidayListForYear, validateHolidayException,
@@ -35,8 +35,15 @@ app.use('/api/*', async (c, next) => {
       c.req.header('Cf-Access-Jwt-Assertion'),
       c.req.header('Cookie'),
     );
-    if (!config || !token || !(await verifyAccessJwt(token, config))) {
-      return c.json({ error: 'unauthorized' }, 401);
+    const reason = !config
+      ? 'config_missing'
+      : !token
+        ? 'token_missing'
+        : await verifyAccessJwtDetailed(token, config);
+    if (reason) {
+      // Reason names the failing check only (no configured/claimed values),
+      // so a misconfigured deployment can be diagnosed from the response.
+      return c.json({ error: 'unauthorized', reason }, 401);
     }
   }
   await next();

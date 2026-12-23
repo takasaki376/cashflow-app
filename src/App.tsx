@@ -213,7 +213,7 @@ export default function App() {
               </p>
             )}
             <section className="grid g2">
-              <div className="card"><h2>月末残高の推移</h2><BalanceChart values={monthly.map((m) => m.endBalanceYen)} /></div>
+              <div className="card"><h2>月末残高の推移</h2><BalanceChart months={monthly.map((m) => m.ym)} values={monthly.map((m) => m.endBalanceYen)} /></div>
               <div className="card"><h2>口座別残高</h2>
                 {accounts.map((a) => (
                   <div key={a.id} className="row stack-mobile"><span>{a.name}</span><b className="amt">{yen(balanceOn(a, txs, todayIso()))}</b></div>
@@ -340,13 +340,49 @@ export default function App() {
   );
 }
 
-function BalanceChart({ values }: { values: number[] }) {
+function BalanceChart({ months, values }: { months: string[]; values: number[] }) {
   if (values.length === 0) return null;
-  const min = Math.min(...values); const max = Math.max(...values);
-  const span = Math.max(1, max - min);
-  const points = values.map((v, i) => `${(i / (values.length - 1)) * 620 + 10},${160 - ((v - min) / span) * 130}`).join(' ');
+  const W = 680; const H = 230;
+  const padL = 64; const padR = 16; const padT = 14; const padB = 30;
+  const plotW = W - padL - padR; const plotH = H - padT - padB;
+  // Y axis: 500,000 yen steps (doubled only if the range is very wide).
+  let step = 500_000;
+  while ((Math.max(...values) - Math.min(...values)) / step > 12) step *= 2;
+  const yMin = Math.floor(Math.min(...values) / step) * step;
+  const yMax = Math.max(yMin + step, Math.ceil(Math.max(...values) / step) * step);
+  const x = (i: number) => padL + (values.length === 1 ? plotW / 2 : (i / (values.length - 1)) * plotW);
+  const y = (v: number) => padT + (1 - (v - yMin) / (yMax - yMin)) * plotH;
+  const ticks: number[] = [];
+  for (let v = yMin; v <= yMax; v += step) ticks.push(v);
+  const yLabel = (v: number) => v === 0 ? '0' : `${v / 10_000}万`;
+  const points = values.map((v, i) => `${x(i)},${y(v)}`).join(' ');
   return (
-    <svg viewBox="0 0 640 190" className="chart" role="img" aria-label="残高推移グラフ">
+    <svg viewBox={`0 0 ${W} ${H}`} className="chart" role="img" aria-label="残高推移グラフ">
+      {ticks.map((v) => (
+        <g key={v}>
+          <line x1={padL} x2={W - padR} y1={y(v)} y2={y(v)}
+            stroke={v === 0 ? '#b9ac93' : '#e7dfcf'} strokeWidth="1" />
+          <text x={padL - 8} y={y(v) + 4} textAnchor="end" fontSize="11" fill="#6b756e">{yLabel(v)}</text>
+        </g>
+      ))}
+      {months.map((ym, i) => {
+        const month = Number(ym.slice(5, 7));
+        if (month === 1) {
+          return (
+            <g key={ym}>
+              <line x1={x(i)} x2={x(i)} y1={padT} y2={padT + plotH} stroke="#c9bda2" strokeWidth="1.5" />
+              <text x={x(i)} y={H - 8} textAnchor="middle" fontSize="11" fill="#6b756e">{ym.slice(0, 4)}年</text>
+            </g>
+          );
+        }
+        if (month % 3 === 1) { // Apr / Jul / Oct: quarter marks, dotted, no label
+          return (
+            <line key={ym} x1={x(i)} x2={x(i)} y1={padT} y2={padT + plotH}
+              stroke="#d8cfba" strokeWidth="1" strokeDasharray="3 4" />
+          );
+        }
+        return null;
+      })}
       <polyline points={points} fill="none" stroke="#315c4d" strokeWidth="3" strokeLinejoin="round" />
     </svg>
   );
@@ -420,7 +456,7 @@ function MonthlyView({ accounts, txs, monthly, onEdit }: {
   return (
     <>
       <header className="top"><div><h1>36か月見込み</h1><div className="sub">月別表示は日別予定の集計です</div></div></header>
-      <section className="card"><h2>月末残高の推移</h2><BalanceChart values={monthly.map((m) => m.endBalanceYen)} /></section>
+      <section className="card"><h2>月末残高の推移</h2><BalanceChart months={monthly.map((m) => m.ym)} values={monthly.map((m) => m.endBalanceYen)} /></section>
       <section className="card table-wrap"><table>
         <thead><tr><th>月</th><th>収入</th><th>支出</th><th>差し引き</th><th>月末残高</th></tr></thead>
         <tbody>{monthly.map((m) => (

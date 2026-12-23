@@ -630,14 +630,14 @@ function ApiCardView({ notify, goRules, onChanged }: {
             setSelectedId(e.target.value);
             await loadCycle(e.target.value);
           }}>
-            {cards.map((c) => <option key={c.id} value={c.id}>{c.name}（利用予定 {yen(c.defaultPlannedYen)}）</option>)}
+            {cards.map((c) => <option key={c.id} value={c.id}>{c.name}（毎月の基準額 {yen(c.defaultPlannedYen)}）</option>)}
           </select></div>
       )}
 
       {data && summary && (
         <>
           <section className="grid g4">
-            <div className="card"><div className="label">利用予定金額</div><div className="num">{yen(summary.plannedYen)}</div></div>
+            <div className="card"><div className="label">この支払い分の利用予定金額</div><div className="num">{yen(summary.plannedYen)}</div></div>
             <div className="card"><div className="label">記録済み利用</div><div className="num">{yen(summary.recordedYen)}</div></div>
             <div className="card"><div className="label">使える残り</div><div className="num" style={{ color: summary.remainingYen < 0 ? '#b4553f' : '#27785c' }}>{yen(summary.remainingYen)}</div></div>
             <div className="card"><div className="label">支払い見込み</div><div className="num">{yen(summary.paymentForecastYen)}</div></div>
@@ -645,29 +645,37 @@ function ApiCardView({ notify, goRules, onChanged }: {
           <section className="card"><h2>消込状況</h2>
             <div className="bar"><i style={{ width: `${Math.min(100, summary.usagePercent)}%` }} /></div>
             <div className="sub">{yen(summary.recordedYen)} / {yen(summary.plannedYen)}（{summary.usagePercent}%）</div>
-            <h3>このカードの利用予定額を変更</h3>
+            {summary.plannedYen !== data.card.defaultPlannedYen && (
+              <p className="sub">
+                この支払い分は{yen(summary.plannedYen)}で、毎月の基準額{yen(data.card.defaultPlannedYen)}とは別に
+                個別変更されています。下の基準額を変更しても、この支払い分の個別変更はそのまま残ります。
+              </p>
+            )}
+            <h3>毎月の基準額を変更</h3>
             <p className="sub">
-              利用予定額と定期ルールの金額は同じ金額です。変更は、この周期
+              毎月の基準額と定期ルールの金額は同じ金額です。変更は、この周期
               （{data.cycle.periodStart} 〜 {data.cycle.periodEnd} 利用分）の支払日
-              <b>{data.cycle.paymentDate}</b> の支払い予定と、それ以降の未来分へ反映されます。
+              <b>{data.cycle.paymentDate}</b> 以降の未来分へ反映されます。
+              ただし日別残高で個別変更した支払い分は、その金額のまま残ります。
               それより前の支払い（前周期分）は変わりません。
-              支払い見込みは利用予定額と記録済み利用額の大きい方のため、
+              支払い見込みはこの支払い分の利用予定金額と記録済み利用額の大きい方のため、
               記録済み利用額より小さい予定額にしても支払い見込みは記録済み利用額のままです。
             </p>
-            <div className="field"><label>利用予定額</label>
+            <div className="field"><label>毎月の基準額</label>
               <input inputMode="numeric" value={plannedInput} onChange={(e) => setPlannedInput(e.target.value)} /></div>
-            <button className="btn" disabled={plannedInput === '' || Number(plannedInput) < 0}
+            <button className="btn" disabled={plannedInput === '' || Number(plannedInput) < 0
+              || Number(plannedInput) === data.card.defaultPlannedYen}
               onClick={async () => {
                 const res = await apiSend<CardCycleResponse>(
                   `/api/cards/${data.card.id}/planned`, 'PUT', { plannedYen: Number(plannedInput) });
                 setData(res);
                 setCards((prev) => prev.map((c) => c.id === res.card.id ? res.card : c));
                 await onChanged();
-                notify(`「${res.card.name}」の利用予定額と定期ルールの金額を${yen(res.card.defaultPlannedYen)}に変更しました。`
+                notify(`「${res.card.name}」の毎月の基準額と定期ルールの金額を${yen(res.card.defaultPlannedYen)}に変更しました。`
                   + `${res.cycle.paymentDate} の支払い見込みは${yen(res.summary.paymentForecastYen)}で、日別残高にも反映されています。`
                   + (res.summary.recordedYen > res.summary.plannedYen
                     ? `記録済み利用額${yen(res.summary.recordedYen)}が予定額を上回るため、支払い見込みは記録済み利用額になっています。` : ''));
-              }}>利用予定額を変更する</button>
+              }}>毎月の基準額を変更する</button>
           </section>
           <section className="grid g2">
             <div className="card"><h2>利用明細（全件）</h2>

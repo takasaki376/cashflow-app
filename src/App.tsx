@@ -238,17 +238,8 @@ export default function App() {
             goTransfer={() => setView('transfer')}
             onEdit={(t) => { setEditingTx(t); setView(t.kind === 'transfer' ? 'transfer' : 'entry'); }} />}
         {view === 'monthly' && (
-          <>
-            <header className="top"><div><h1>36か月見込み</h1><div className="sub">月別表示は日別予定の集計です</div></div></header>
-            <section className="card"><h2>月末残高の推移</h2><BalanceChart values={monthly.map((m) => m.endBalanceYen)} /></section>
-            <section className="card table-wrap"><table>
-              <thead><tr><th>月</th><th>収入</th><th>支出</th><th>差し引き</th><th>月末残高</th></tr></thead>
-              <tbody>{monthly.map((m) => (
-                <tr key={m.ym}><td>{m.ym}</td><td className="plus">{yen(m.incomeYen)}</td><td className="minus">{yen(-m.expenseYen)}</td><td>{signed(m.netYen)}</td><td><b>{yen(m.endBalanceYen)}</b></td></tr>
-              ))}</tbody>
-            </table></section>
-            <p className="sub">修繕積立金は別枠累計として表示し、口座残高には含めません。</p>
-          </>
+          <MonthlyView accounts={accounts} txs={txs} monthly={monthly}
+            onEdit={(t) => { setEditingTx(t); setView(t.kind === 'transfer' ? 'transfer' : 'entry'); }} />
         )}
 
         {view === 'card' && (
@@ -358,6 +349,97 @@ function BalanceChart({ values }: { values: number[] }) {
     <svg viewBox="0 0 640 190" className="chart" role="img" aria-label="残高推移グラフ">
       <polyline points={points} fill="none" stroke="#315c4d" strokeWidth="3" strokeLinejoin="round" />
     </svg>
+  );
+}
+
+function MonthlyView({ accounts, txs, monthly, onEdit }: {
+  accounts: Account[]; txs: Transaction[];
+  monthly: ReturnType<typeof monthlySummaries>;
+  onEdit: (t: Transaction) => void;
+}) {
+  const [openKey, setOpenKey] = useState<string | null>(null);
+  const breakdown = useMemo(() => {
+    const txById = new Map(txs.map((t) => [t.id, t]));
+    const accountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? '';
+    // ym -> income/expense -> grouped items (same label + confirmed state)
+    const byMonth = new Map<string, { income: Map<string, MonthlyItem>; expense: Map<string, MonthlyItem> }>();
+    interface MonthlyItem {
+      label: string; amountYen: number; confirmed: boolean; txs: Transaction[];
+    }
+    for (const m of expandMovements(txs)) {
+      const tx = txById.get(m.transactionId);
+      if (!tx || m.amountYen === 0) continue;
+      const ym = m.date.slice(0, 7);
+      const side = m.amountYen > 0 ? 'income' : 'expense';
+      const label = tx.kind === 'transfer'
+        ? `振替${m.amountYen < 0 ? '→' : '←'}${accountName(m.amountYen < 0 ? tx.toAccountId ?? '' : tx.fromAccountId ?? '')}（${accountName(m.accountId)}）`
+        : `${tx.name}（${accountName(m.accountId)}）`;
+      const confirmed = tx.status === 'confirmed' || tx.status === 'actual';
+      const month = byMonth.get(ym) ?? { income: new Map(), expense: new Map() };
+      const key = `${label}|${confirmed ? 'c' : 'u'}`;
+      const item: MonthlyItem = month[side].get(key) ?? { label, amountYen: 0, confirmed, txs: [] };
+      item.amountYen += m.amountYen;
+      if (!item.txs.some((t) => t.id === tx.id)) item.txs.push(tx);
+      month[side].set(key, item);
+      byMonth.set(ym, month);
+    }
+    const sorted = (map: Map<string, MonthlyItem>) =>
+      [...map.values()].sort((a, b) => Math.abs(b.amountYen) - Math.abs(a.amountYen));
+    return new Map([...byMonth].map(([ym, v]) => [ym, {
+      income: sorted(v.income), expense: sorted(v.expense),
+    }]));
+  }, [accounts, txs]);
+
+  const cell = (ym: string, side: 'income' | 'expense', totalYen: number) => {
+    const key = `${ym}-${side}`;
+    const items = breakdown.get(ym)?.[side] ?? [];
+    if (items.length === 0) return <span className="sub">—</span>;
+    return (
+      <span className={`tx-total-wrap${openKey === key ? ' open' : ''}`}>
+        <button className={`tx-total${side === 'income' ? ' plus' : ' minus'}`}
+          aria-label={`${ym}の${side === 'income' ? '収入' : '支出'}内訳を表示`}
+          onClick={() => setOpenKey(openKey === key ? null : key)}>
+          {yen(totalYen)}
+        </button>
+        <span className={`tx-popover monthly-popover${side === 'expense' ? ' right' : ''}`} role="tooltip">
+          <span className="tx-popover-head">{ym} {side === 'income' ? '収入' : '支出'}の内訳</span>
+          {items.map((item) => (
+            <button key={`${item.label}-${item.confirmed}`}
+              className={`tx-popover-item${item.confirmed ? '' : ' unconfirmed'}`}
+              title={item.txs.length === 1 ? 'クリックして金額・状態を編集' : undefined}
+              onClick={() => { if (item.txs.length === 1) onEdit(item.txs[0]); }}>
+              <span>{item.label}{item.txs.length > 1 ? ` ×${item.txs.length}` : ''}</span>
+              <b>{signed(item.amountYen)}</b>
+            </button>
+          ))}
+        </span>
+      </span>
+    );
+  };
+
+  return (
+    <>
+      <header className="top"><div><h1>36か月見込み</h1><div className="sub">月別表示は日別予定の集計です</div></div></header>
+      <section className="card"><h2>月末残高の推移</h2><BalanceChart values={monthly.map((m) => m.endBalanceYen)} /></section>
+      <section className="card table-wrap"><table>
+        <thead><tr><th>月</th><th>収入</th><th>支出</th><th>差し引き</th><th>月末残高</th></tr></thead>
+        <tbody>{monthly.map((m) => (
+          <tr key={m.ym}>
+            <td>{m.ym}</td>
+            <td>{cell(m.ym, 'income', m.incomeYen)}</td>
+            <td>{cell(m.ym, 'expense', -m.expenseYen)}</td>
+            <td>{signed(m.netYen)}</td>
+            <td><b>{yen(m.endBalanceYen)}</b></td>
+          </tr>
+        ))}</tbody>
+      </table></section>
+      <p className="sub">
+        収入・支出の金額にマウスを乗せる（スマホではタップする）と内訳が吹き出しで出ます。
+        背景が白い行は確定・実績、薄いピンクの行は未確定（見込み・概算）です。
+        内訳が1件の行はクリックで編集できます。振替は収入・支出の両方に含まれます。
+      </p>
+      <p className="sub">修繕積立金は別枠累計として表示し、口座残高には含めません。</p>
+    </>
   );
 }
 

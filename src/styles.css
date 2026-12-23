@@ -110,3 +110,7 @@ th { color: #77817a; font-weight: 600; }
 .daily-all .daily-date.holiday { color: #c0392b; font-weight: 700; }
 .tx-popover-item.unconfirmed { background: #fdeef2; }
 .tx-popover-item.unconfirmed:hover { background: #fbdfe8; }
+.monthly-popover { min-width: 300px; max-height: 340px; overflow-y: auto; }
+.monthly-popover.right { left: auto; right: 0; }
+.monthly-popover.right::before { left: auto; right: 18px; }
+.tx-popover-head { display: block; font-weight: 700; padding: 4px 8px 8px; }

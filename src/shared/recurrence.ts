@@ -192,7 +192,7 @@ export function isSameRecurrenceRule(a: RecurrenceRule, b: RecurrenceRule): bool
   const norm = (r: RecurrenceRule) => JSON.stringify({
     name: r.name.trim(), kind: r.kind,
     accountId: r.accountId ?? null, fromAccountId: r.fromAccountId ?? null,
-    toAccountId: r.toAccountId ?? null, categoryId: r.categoryId ?? null,
+    toAccountId: r.toAccountId ?? null, categoryId: r.categoryId ?? null, cardId: r.cardId ?? null,
     intervalMonths: r.intervalMonths ?? 1, dayOfMonth: r.dayOfMonth ?? 1,
     isMonthEnd: !!r.isMonthEnd, startDate: r.startDate, endDate: r.endDate ?? null,
     maxOccurrences: r.maxOccurrences ?? null,

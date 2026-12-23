@@ -41,6 +41,8 @@ export interface RecurrenceRule {
   fromAccountId?: string;
   toAccountId?: string;
   categoryId?: string;
+  /** Expense charged to this card each occurrence; generates no bank row. */
+  cardId?: string;
   intervalMonths: number;
   dayOfMonth: number; // 1-31, ignored when isMonthEnd
   isMonthEnd?: boolean;
@@ -85,10 +87,9 @@ export interface Card {
   paymentMonthOffset: number;
   businessDayAdjustment: BusinessDayAdjustment;
   /**
-   * 利用予定額 entered per card. This is the source of truth for cycle
-   * planning (copied to each cycle's planned_yen); the linked recurrence
-   * rule's amount is only the initial payment forecast and amount revisions
-   * of the rule do not overwrite it.
+   * 変動分の毎月見込み額. A cycle's planned total is this variable part
+   * (copied to cycle planned_yen) plus the card's recurring charges for
+   * the period (積み上げ方式).
    */
   defaultPlannedYen: number;
   /** Recurrence rule generating this card's payment rows, if linked. */
@@ -103,7 +104,7 @@ export interface CardBillingCycle {
   periodEnd: ISODate; // closing date
   paymentDate: ISODate; // business-day adjusted payment date
   paymentNominalDate: ISODate; // nominal payment date (matches the rule row)
-  plannedYen: number; // 利用予定額 for this cycle
+  plannedYen: number; // 変動分の見込み額 for this cycle (定期分は別に積み上げる)
   confirmedYen?: number;
   status: 'open' | 'closed' | 'confirmed' | 'paid';
   paymentTransactionId?: string;

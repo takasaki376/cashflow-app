@@ -10,25 +10,84 @@ export interface CardUsageItem {
   categoryId?: string;
   note?: string;
   source?: 'manual' | 'muse_browser' | 'csv_import';
+  /** variable = 変動分から消し込む / recurring = 定期の金額を確定させる */
+  allocation?: 'variable' | 'recurring';
+  recurrenceRuleId?: string;
+  occurrenceDate?: ISODate;
+}
+
+/** One forecast occurrence of a card-charged recurring rule in a cycle. */
+export interface RecurringCardCharge {
+  ruleId: string;
+  name: string;
+  date: ISODate;
+  forecastYen: number;
+  confirmedYen?: number; // actual amount once recorded as recurring
 }
 
 export interface CardCycleSummary {
+  /** 利用予定金額（合計）= 変動分 + 定期分 */
   plannedYen: number;
+  variablePlannedYen: number;
+  recurringPlannedYen: number; // confirmed actual replaces forecast
   recordedYen: number;
-  remainingYen: number; // planned - recorded (can go negative)
-  paymentForecastYen: number; // max(planned, recorded)
+  variableRecordedYen: number;
+  recurringRecordedYen: number;
+  remainingYen: number; // planned total - recorded (can go negative)
+  remainingVariableYen: number; // variable planned - variable recorded
+  paymentForecastYen: number; // max(planned total, recorded)
   usagePercent: number;
+  recurringCharges: RecurringCardCharge[];
 }
 
-export function summarizeCycle(plannedYen: number, items: CardUsageItem[]): CardCycleSummary {
-  const recorded = items.reduce((s, i) => s + i.amountYen, 0);
+/**
+ * 積み上げ方式: planned total = variable part + recurring charges.
+ * An actual recorded as 'recurring' confirms that rule's occurrence, so
+ * its actual amount replaces the forecast in the planned total. An actual
+ * recorded as 'variable' only deducts from the variable part.
+ */
+export function summarizeCycle(
+  variablePlannedYen: number,
+  items: CardUsageItem[],
+  charges: RecurringCardCharge[] = [],
+): CardCycleSummary {
+  const recurringCharges = charges.map((ch) => ({ ...ch }));
+  for (const item of items) {
+    if (item.allocation !== 'recurring' || !item.recurrenceRuleId) continue;
+    const target = recurringCharges.find((ch) => ch.ruleId === item.recurrenceRuleId
+      && ch.confirmedYen === undefined
+      && (!item.occurrenceDate || ch.date === item.occurrenceDate))
+      ?? recurringCharges.find((ch) => ch.ruleId === item.recurrenceRuleId && ch.confirmedYen === undefined);
+    if (target) target.confirmedYen = item.amountYen;
+  }
+  const recurringPlannedYen = recurringCharges.reduce(
+    (sum, ch) => sum + (ch.confirmedYen ?? ch.forecastYen), 0);
+  const plannedYen = variablePlannedYen + recurringPlannedYen;
+  const recordedYen = items.reduce((sum, i) => sum + i.amountYen, 0);
+  const recurringRecordedYen = items
+    .filter((i) => i.allocation === 'recurring')
+    .reduce((sum, i) => sum + i.amountYen, 0);
+  const variableRecordedYen = recordedYen - recurringRecordedYen;
   return {
     plannedYen,
-    recordedYen: recorded,
-    remainingYen: plannedYen - recorded,
-    paymentForecastYen: Math.max(plannedYen, recorded),
-    usagePercent: plannedYen > 0 ? Math.round((recorded / plannedYen) * 100) : 0,
+    variablePlannedYen,
+    recurringPlannedYen,
+    recordedYen,
+    variableRecordedYen,
+    recurringRecordedYen,
+    remainingYen: plannedYen - recordedYen,
+    remainingVariableYen: variablePlannedYen - variableRecordedYen,
+    paymentForecastYen: Math.max(plannedYen, recordedYen),
+    usagePercent: plannedYen > 0 ? Math.round((recordedYen / plannedYen) * 100) : 0,
+    recurringCharges,
   };
+}
+
+/** Merchant text matches a recurring rule name (for bulk-import allocation). */
+export function merchantMatchesRule(merchant: string, ruleName: string): boolean {
+  const norm = (t: string) => t.normalize('NFKC').trim().replace(/\s+/g, '').toLowerCase();
+  const m = norm(merchant); const r = norm(ruleName);
+  return r.length >= 2 && (m.includes(r) || r.includes(m));
 }
 
 /** Stable duplicate-detection key: card + date + normalized merchant + amount. */
@@ -128,9 +187,8 @@ export function cycleDatesFor(terms: CardTerms, date: ISODate): CardCycleDates {
 }
 
 /**
- * 利用予定額 for a new cycle: cards.default_planned_yen. It is the same
- * value as the linked recurrence rule's amount (one field on screen, stored
- * in both places and kept in sync by every edit path).
+ * 変動分の見込み額 for a new cycle: cards.default_planned_yen.
+ * Recurring card charges stack on top of it in summarizeCycle.
  */
 export function plannedYenForCycle(card: Pick<Card, 'defaultPlannedYen'>): number {
   return card.defaultPlannedYen;

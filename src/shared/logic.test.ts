@@ -393,9 +393,7 @@ describe('card billing cycles (multiple cards, per-card planned amount)', () => 
       periodStart: '2027-03-01', periodEnd: '2027-03-31', paymentNominalDate: '2027-04-30',
     });
   });
-  it('planned amount comes from the card, not the recurrence rule amount', () => {
-    // 利用予定額 is entered per card; the rule amount is only the initial
-    // payment forecast, so a rule amount revision must not change it.
+  it('variable planned amount comes from the card', () => {
     expect(plannedYenForCycle({ defaultPlannedYen: 80_000 })).toBe(80_000);
     expect(plannedYenForCycle({ defaultPlannedYen: 150_000 })).toBe(150_000);
   });
@@ -407,6 +405,34 @@ describe('card billing cycles (multiple cards, per-card planned amount)', () => 
     expect(isCardTerminated(terms, '2027-01-27', '2026-12-21')).toBe(false);
     expect(isCardTerminated(terms, '2027-05-31', '2026-12-21')).toBe(false);
     expect(isCardTerminated(terms, undefined, '2026-12-21')).toBe(false);
+  });
+  it('stacks recurring charges on the variable part (積み上げ方式)', () => {
+    const charges = [
+      { ruleId: 'nisa', name: 'NISA積立', date: '2026-12-10', forecastYen: 50_000 },
+      { ruleId: 'sub', name: 'サブスク', date: '2026-12-15', forecastYen: 2_000 },
+    ];
+    // No actuals: planned total = variable 70,000 + recurring 52,000.
+    expect(summarizeCycle(70_000, [], charges)).toMatchObject({
+      plannedYen: 122_000, recurringPlannedYen: 52_000, paymentForecastYen: 122_000,
+    });
+    // Actual as variable: deducts from variable part only.
+    const variable = summarizeCycle(70_000, [
+      { cycleId: 'c', usedDate: '2026-12-05', merchant: '店', amountYen: 30_000, allocation: 'variable' as const },
+    ], charges);
+    expect(variable).toMatchObject({
+      plannedYen: 122_000, remainingVariableYen: 40_000, remainingYen: 92_000,
+    });
+    // Actual as recurring: confirms NISA at 30,000 (reduced), so the
+    // planned total drops by the 20,000 difference.
+    const confirmed = summarizeCycle(70_000, [
+      { cycleId: 'c', usedDate: '2026-12-10', merchant: '楽天証券', amountYen: 30_000,
+        allocation: 'recurring' as const, recurrenceRuleId: 'nisa', occurrenceDate: '2026-12-10' },
+    ], charges);
+    expect(confirmed).toMatchObject({
+      plannedYen: 102_000, recurringPlannedYen: 32_000, paymentForecastYen: 102_000,
+      remainingVariableYen: 70_000,
+    });
+    expect(confirmed.recurringCharges[0].confirmedYen).toBe(30_000);
   });
   it('payment forecast stays at recorded amount when planned is lowered below it', () => {
     const summary = summarizeCycle(150_000, [

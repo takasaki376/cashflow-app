@@ -75,13 +75,18 @@ export function monthlySummaries(
   accountId?: string,
 ): MonthlySummary[] {
   const targets = accountId ? accounts.filter((a) => a.id === accountId) : accounts;
-  const movements = expandMovements(transactions).filter((m) => targets.some((a) => a.id === m.accountId));
+  // Transfers between own accounts are neither income nor expense in the
+  // monthly (all-accounts) view; they only move money between accounts.
+  // End balances still include them via balanceOn.
+  const transferIds = new Set(transactions.filter((t) => t.kind === 'transfer').map((t) => t.id));
+  const movements = expandMovements(transactions)
+    .filter((m) => targets.some((a) => a.id === m.accountId) && !transferIds.has(m.transactionId));
   const rows: MonthlySummary[] = [];
   for (let i = 0; i < months; i++) {
     const ym = addMonthsToYm(fromYm, i);
     const inMonth = movements.filter((m) => monthKey(m.date) === ym);
     const income = inMonth.filter((m) => m.amountYen > 0).reduce((s, m) => s + m.amountYen, 0);
-    const expense = -inMonth.filter((m) => m.amountYen < 0).reduce((s, m) => s + m.amountYen, 0);
+    const expense = 0 - inMonth.filter((m) => m.amountYen < 0).reduce((s, m) => s + m.amountYen, 0);
     const end = targets.reduce((s, a) => s + balanceOn(a, transactions, monthEnd(ym)), 0);
     rows.push({ ym, incomeYen: income, expenseYen: expense, netYen: income - expense, endBalanceYen: end });
   }

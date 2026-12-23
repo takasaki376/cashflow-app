@@ -368,12 +368,12 @@ function MonthlyView({ accounts, txs, monthly, onEdit }: {
     }
     for (const m of expandMovements(txs)) {
       const tx = txById.get(m.transactionId);
-      if (!tx || m.amountYen === 0) continue;
+      // Monthly view is all accounts combined, so transfers are not shown
+      // as income/expense (they still appear in the daily per-account view).
+      if (!tx || tx.kind === 'transfer' || m.amountYen === 0) continue;
       const ym = m.date.slice(0, 7);
       const side = m.amountYen > 0 ? 'income' : 'expense';
-      const label = tx.kind === 'transfer'
-        ? `振替${m.amountYen < 0 ? '→' : '←'}${accountName(m.amountYen < 0 ? tx.toAccountId ?? '' : tx.fromAccountId ?? '')}（${accountName(m.accountId)}）`
-        : `${tx.name}（${accountName(m.accountId)}）`;
+      const label = `${tx.name}（${accountName(m.accountId)}）`;
       const confirmed = tx.status === 'confirmed' || tx.status === 'actual';
       const month = byMonth.get(ym) ?? { income: new Map(), expense: new Map() };
       const key = `${label}|${confirmed ? 'c' : 'u'}`;
@@ -436,7 +436,7 @@ function MonthlyView({ accounts, txs, monthly, onEdit }: {
       <p className="sub">
         収入・支出の金額にマウスを乗せる（スマホではタップする）と内訳が吹き出しで出ます。
         背景が白い行は確定・実績、薄いピンクの行は未確定（見込み・概算）です。
-        内訳が1件の行はクリックで編集できます。振替は収入・支出の両方に含まれます。
+        内訳が1件の行はクリックで編集できます。口座間の振替は収入・支出に含めません。
       </p>
       <p className="sub">修繕積立金は別枠累計として表示し、口座残高には含めません。</p>
     </>

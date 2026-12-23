@@ -40,6 +40,11 @@ describe('balance calculation', () => {
     expect(balanceOn(a, txs, '2026-12-31')).toBe(450_000);
     expect(balanceOn(b, txs, '2026-12-31')).toBe(150_000);
     expect(expandMovements(txs).reduce((s, m) => s + m.amountYen, 0)).toBe(0);
+    // Monthly income/expense exclude transfers (all-accounts view).
+    const monthly = monthlySummaries([a, b], txs, '2026-12', 1);
+    expect(monthly[0].incomeYen).toBe(0);
+    expect(monthly[0].expenseYen).toBe(0);
+    expect(monthly[0].endBalanceYen).toBe(600_000);
   });
 
   it('cancelled and deleted rows are excluded', () => {

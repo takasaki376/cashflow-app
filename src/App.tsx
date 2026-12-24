@@ -24,6 +24,15 @@ type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'ent
 const yen = (n: number) => `${n < 0 ? '-' : ''}${Math.abs(n).toLocaleString()}円`;
 const signed = (n: number) => `${n > 0 ? '+' : ''}${yen(n)}`;
 const todayIso = () => new Date().toISOString().slice(0, 10);
+// Money inputs accept commas, full-width digits and a trailing 円,
+// e.g. "438,935" / "４３８９３５" / "438935円" all parse to 438935.
+const parseYen = (v: string): number => {
+  const normalized = v
+    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/[，,、\s円]/g, '')
+    .replace(/−/g, '-');
+  return normalized === '' || normalized === '-' ? NaN : Number(normalized);
+};
 const NAV: { id: View; label: string }[] = [
   { id: 'home', label: 'ホーム' }, { id: 'daily', label: '日別残高' },
   { id: 'monthly', label: '36か月' }, { id: 'card', label: 'カード消込' },
@@ -118,6 +127,7 @@ export default function App() {
   const accountName = (id?: string) => accounts.find((a) => a.id === id)?.name ?? '';
 
   async function addTransaction(t: Omit<Transaction, 'id'>) {
+    try {
     if (!demoMode) {
       const created = await apiSend<Transaction>('/api/transactions', 'POST', t);
       setTxs((prev) => [...prev, created]);
@@ -125,9 +135,13 @@ export default function App() {
       setTxs((prev) => [...prev, { ...t, id: `local-${Date.now()}` }]);
     }
     setMessage('登録しました。日別・月別・口座別へ自動反映されます。');
+    } catch (e) {
+      setMessage(`登録できませんでした：${e instanceof Error ? e.message : '不明なエラー'}`);
+    }
   }
 
   async function saveEditedTransaction(t: Transaction) {
+    try {
     if (!demoMode) {
       await apiSend(`/api/transactions/${t.id}`, 'PUT', t);
       await reloadTxsAndCards();
@@ -137,9 +151,13 @@ export default function App() {
     setEditingTx(null);
     setView('daily');
     setMessage(`「${t.name}」を更新しました。この回だけの変更として保護され、定期ルールの再生成でも上書きされません。`);
+    } catch (e) {
+      setMessage(`更新できませんでした：${e instanceof Error ? e.message : '不明なエラー'}。入力内容はそのまま残っています。`);
+    }
   }
 
   async function deleteEditedTransaction(t: Transaction) {
+    try {
     if (!demoMode) {
       await apiSend(`/api/transactions/${t.id}`, 'DELETE');
       await reloadTxsAndCards();
@@ -149,6 +167,9 @@ export default function App() {
     setEditingTx(null);
     setView('daily');
     setMessage(`「${t.name}」（${t.scheduledDate}）を削除しました。`);
+    } catch (e) {
+      setMessage(`削除できませんでした：${e instanceof Error ? e.message : '不明なエラー'}`);
+    }
   }
 
   return (
@@ -631,7 +652,7 @@ function DemoCardView({ usage, setUsage, notify }: {
           <div className="field"><label>金額（返品・取消はマイナス）</label><input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="例：8420" /></div>
           <button className="btn" onClick={() => {
             if (!merchant || !amount) return;
-            setUsage([...usage, { cycleId: 'demo-cycle', usedDate, merchant, amountYen: Number(amount), source: 'manual' }]);
+            setUsage([...usage, { cycleId: 'demo-cycle', usedDate, merchant, amountYen: parseYen(amount), source: 'manual' }]);
             setMerchant(''); setAmount(''); notify('明細を記録しました。使える残り額が更新されます。');
           }}>記録する</button>
         </div>
@@ -802,11 +823,11 @@ function ApiCardView({ notify, goRules, onChanged }: {
             </p>
             <div className="field"><label>変動分の見込み額（毎月）</label>
               <input inputMode="numeric" value={plannedInput} onChange={(e) => setPlannedInput(e.target.value)} /></div>
-            <button className="btn" disabled={plannedInput === '' || Number(plannedInput) < 0
-              || Number(plannedInput) === data.card.defaultPlannedYen}
+            <button className="btn" disabled={plannedInput === '' || parseYen(plannedInput) < 0
+              || parseYen(plannedInput) === data.card.defaultPlannedYen}
               onClick={async () => {
                 const res = await apiSend<CardCycleResponse>(
-                  `/api/cards/${data.card.id}/planned`, 'PUT', { plannedYen: Number(plannedInput) });
+                  `/api/cards/${data.card.id}/planned`, 'PUT', { plannedYen: parseYen(plannedInput) });
                 setData(res);
                 setCards((prev) => prev.map((c) => c.id === res.card.id ? res.card : c));
                 await onChanged();
@@ -868,7 +889,7 @@ function ApiCardView({ notify, goRules, onChanged }: {
                   try {
                     await apiSend('/api/card-usage', 'POST', {
                       cardId: data.card.id, cycleId: data.cycle.id, usedDate, merchant,
-                      amountYen: Number(amount), source: 'manual', allocation,
+                      amountYen: parseYen(amount), source: 'manual', allocation,
                       recurrenceRuleId: allocation === 'recurring' ? charge?.ruleId : undefined,
                     });
                   } catch (e) {
@@ -879,7 +900,7 @@ function ApiCardView({ notify, goRules, onChanged }: {
                   await loadCycle(data.card.id);
                   await onChanged();
                   notify(allocation === 'recurring'
-                    ? `「${charge?.name}」を${yen(Number(amount))}で確定しました。見込みとの差額分だけ支払い見込みが変わります。`
+                    ? `「${charge?.name}」を${yen(parseYen(amount))}で確定しました。見込みとの差額分だけ支払い見込みが変わります。`
                     : '明細を記録しました。変動分で使える残りと支払い見込みが更新されます。');
                 }}>記録する</button>
             </div>
@@ -938,7 +959,7 @@ function ApiCardView({ notify, goRules, onChanged }: {
                 recurrenceRuleId: linkRule.id,
                 closingDay: Number(linkClosingDay),
                 paymentMonthOffset: Number(linkOffset),
-                defaultPlannedYen: linkPlanned === '' ? amountForDate(linkRule, todayIso()) : Number(linkPlanned),
+                defaultPlannedYen: linkPlanned === '' ? amountForDate(linkRule, todayIso()) : parseYen(linkPlanned),
               });
               await loadAll(created.id);
               await onChanged();
@@ -969,7 +990,7 @@ function TransferForm({ accounts, txs, initial, onSubmit, onSaveEdit, onDeleteEd
   const [status, setStatus] = useState<Transaction['status']>(initial?.status ?? 'forecast');
   const fromAccount = accounts.find((a) => a.id === from);
   const toAccount = accounts.find((a) => a.id === to);
-  const amt = Number(amount) || 0;
+  const amt = parseYen(amount) || 0;
   return (
     <>
       <header className="top"><div>
@@ -1046,7 +1067,7 @@ function EntryForm({ accounts, initial, onSubmit, onSaveEdit, onDeleteEdit, onCa
   const [amount, setAmount] = useState(initial ? String(initial.amountYen) : '');
   const [date, setDate] = useState(initial?.scheduledDate ?? todayIso());
   const [status, setStatus] = useState<Transaction['status']>(initial?.status ?? 'forecast');
-  const valid = Boolean(name.trim()) && Number(amount) > 0
+  const valid = Boolean(name.trim()) && parseYen(amount) > 0
     && (kind === 'transfer' ? Boolean(fromAccountId && toAccountId && fromAccountId !== toAccountId) : Boolean(accountId));
   return (
     <>
@@ -1087,10 +1108,11 @@ function EntryForm({ accounts, initial, onSubmit, onSaveEdit, onDeleteEdit, onCa
             <option value="estimate">概算</option><option value="forecast">見込み</option>
             <option value="confirmed">確定</option><option value="actual">実績</option>
           </select></div>
+        {!valid && <p className="sub">名前と金額（0より大きい数値。カンマ付きでも可）を入力すると更新できます。</p>}
         <button className="btn wide" disabled={!valid}
           onClick={() => {
             const fields = {
-              kind, name, amountYen: Number(amount), scheduledDate: date, status,
+              kind, name, amountYen: parseYen(amount), scheduledDate: date, status,
               accountId: kind === 'transfer' ? undefined : accountId,
               fromAccountId: kind === 'transfer' ? fromAccountId : undefined,
               toAccountId: kind === 'transfer' ? toAccountId : undefined,
@@ -1446,7 +1468,7 @@ function RuleForm({ accounts, cards, demoMode, notify, onGenerated, onReload }: 
             dayOfMonth: Number(day), startDate, businessDayAdjustment: adjustment,
             defaultStatus, isActive: true,
             maxOccurrences: maxOccurrences ? Number(maxOccurrences) : undefined,
-            amounts: [{ effectiveFrom: startDate, amountYen: Number(amount) }],
+            amounts: [{ effectiveFrom: startDate, amountYen: parseYen(amount) }],
           };
           if (!demoMode) {
             let created: { id: string };
@@ -1464,7 +1486,7 @@ function RuleForm({ accounts, cards, demoMode, notify, onGenerated, onReload }: 
                   closingDay: Number(closingDay), paymentDay: Number(day),
                   paymentMonthOffset: Number(paymentOffset),
                   businessDayAdjustment: adjustment,
-                  defaultPlannedYen: Number(amount),
+                  defaultPlannedYen: parseYen(amount),
                   recurrenceRuleId: created.id,
                 });
               } catch (e) {
@@ -1529,7 +1551,7 @@ function AmountRevision({ txs, demoMode, notify, onReplaceTxs, onReload, initial
   const [effectiveFrom, setEffectiveFrom] = useState(addMonths(todayIso(), 6));
   const [amount, setAmount] = useState('');
   const [preview, setPreview] = useState<AmountRevisionResult | null>(null);
-  const amountYen = Number(amount);
+  const amountYen = parseYen(amount);
   const valid = Boolean(selectedRuleId) && /^\d{4}-\d{2}-\d{2}$/.test(effectiveFrom)
     && Number.isInteger(amountYen) && amountYen >= 1;
 
@@ -1728,8 +1750,8 @@ function AccountManager({ accounts, demoMode, notify, onChange, onReload }: {
           <input inputMode="numeric" value={minimum} onChange={(e) => setMinimum(e.target.value)} /></div>
         <button className="btn wide" disabled={!name.trim() || !baseDate || baseBalance === ''} onClick={async () => {
           const body = {
-            name: name.trim(), baseDate, baseBalanceYen: Number(baseBalance),
-            minimumBalanceYen: Number(minimum || 0),
+            name: name.trim(), baseDate, baseBalanceYen: parseYen(baseBalance),
+            minimumBalanceYen: parseYen(minimum || '0'),
             displayOrder: editingId ? (accounts.find((a) => a.id === editingId)?.displayOrder ?? 0) : accounts.length,
             isActive: true,
           };

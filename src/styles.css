@@ -91,12 +91,12 @@ th { color: #77817a; font-weight: 600; }
 .rule-row { display: flex; align-items: center; gap: 10px; }
 .rule-main { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
 .tx-link { border: 0; background: none; padding: 0; font: inherit; color: #315c4d; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
-.daily-all { overflow-x: auto; }
+.daily-all { overflow-x: auto; padding: 0; }
 .daily-all table { border-collapse: collapse; min-width: 100%; }
 .daily-all th, .daily-all td { padding: 6px 10px; border-bottom: 1px solid #eee7da; white-space: nowrap; text-align: right; }
 .daily-all thead th { text-align: center; background: #f6f1e7; }
-.daily-all .daily-date { text-align: left; position: sticky; left: 0; background: #fff; }
-.daily-all thead .daily-date { background: #f6f1e7; }
+.daily-all .daily-date { text-align: left; position: sticky; left: 0; z-index: 4; background: #fff; box-shadow: 1px 0 0 #eee7da; }
+.daily-all thead .daily-date { background: #f6f1e7; z-index: 5; }
 .num-cell { font-variant-numeric: tabular-nums; }
 .tx-total-wrap { position: relative; display: inline-block; }
 .tx-total { border: 0; background: none; padding: 0; font: inherit; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }

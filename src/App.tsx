@@ -104,6 +104,14 @@ export default function App() {
         setNotifications(notifs.map((n) => ({ id: n.id, title: n.title, body: n.body, createdAt: n.created_at, isRead: n.is_read === 1 })));
         const dismissed = await apiGet<{ account_id: string; ym: string }[]>('/api/dismissed-shortages').catch(() => []);
         setDismissedShortages(dismissed.map((d) => ({ accountId: d.account_id, ym: d.ym })));
+        const pending = localStorage.getItem('cashflow-pending-edit');
+        if (pending) {
+          localStorage.removeItem('cashflow-pending-edit');
+          const draft = JSON.parse(pending) as Transaction;
+          setEditingTx(draft);
+          setView(draft.kind === 'transfer' ? 'transfer' : 'entry');
+          setMessage('前回保存できなかった入力を復元しました。内容を確認して、もう一度更新してください。');
+        }
       } catch { /* demo mode */ }
     })();
   }, []);
@@ -150,9 +158,11 @@ export default function App() {
     }
     setEditingTx(null);
     setView('daily');
+    localStorage.removeItem('cashflow-pending-edit');
     setMessage(`「${t.name}」を更新しました。この回だけの変更として保護され、定期ルールの再生成でも上書きされません。`);
     } catch (e) {
-      setMessage(`更新できませんでした：${e instanceof Error ? e.message : '不明なエラー'}。入力内容はそのまま残っています。`);
+      localStorage.setItem('cashflow-pending-edit', JSON.stringify(t));
+      setMessage(`更新できませんでした：${e instanceof Error ? e.message : '不明なエラー'}`);
     }
   }
 

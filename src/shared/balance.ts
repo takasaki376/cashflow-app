@@ -93,6 +93,24 @@ export function monthlySummaries(
   return rows;
 }
 
+/** Months (YYYY-MM) in which some account's end-of-day balance goes negative. */
+export function negativeMonths(accounts: Account[], transactions: Transaction[], yms: string[]): Set<string> {
+  const wanted = new Set(yms);
+  const result = new Set<string>();
+  if (yms.length === 0) return result;
+  const last = monthEnd(yms[yms.length - 1]);
+  for (const account of accounts) {
+    if (account.baseBalanceYen < 0 && wanted.has(account.baseDate.slice(0, 7))) {
+      result.add(account.baseDate.slice(0, 7));
+    }
+    for (const day of dailyBalances(account, transactions, last)) {
+      const ym = day.date.slice(0, 7);
+      if (day.balanceYen < 0 && wanted.has(ym)) result.add(ym);
+    }
+  }
+  return result;
+}
+
 export interface Shortage { accountId: string; firstBelowDate: ISODate; balanceYen: number; shortageYen: number; lowestDate: ISODate; lowestBalanceYen: number }
 
 export function findShortage(account: Account, transactions: Transaction[], to: ISODate): Shortage | null {

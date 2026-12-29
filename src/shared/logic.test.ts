@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries } from './balance';
+import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries, negativeMonths } from './balance';
 import { todayTokyo } from './dates';
 import {
   BusinessCalendar, JAPAN_HOLIDAY_RULES, describeHolidayRule, equinoxDay, holidayListForYear,
@@ -454,5 +454,16 @@ describe('todayTokyo', () => {
     // 2027-01-01 00:30 JST = 2026-12-31 15:30 UTC
     expect(todayTokyo(new Date('2026-12-31T15:30:00Z'))).toBe('2027-01-01');
     expect(todayTokyo(new Date('2026-12-31T14:59:00Z'))).toBe('2026-12-31');
+  });
+});
+
+describe('negativeMonths', () => {
+  it('flags a month where an account dips below zero mid-month', () => {
+    const acc = [{ id: 'a', name: 'A', baseDate: '2026-12-31', baseBalanceYen: 1000, minimumBalanceYen: 0, displayOrder: 0, isActive: true }];
+    const txs = [
+      { id: 't1', kind: 'expense' as const, accountId: 'a', name: 'x', amountYen: 1500, scheduledDate: '2027-01-10', status: 'forecast' as const },
+      { id: 't2', kind: 'income' as const, accountId: 'a', name: 'y', amountYen: 2000, scheduledDate: '2027-01-25', status: 'forecast' as const },
+    ];
+    expect([...negativeMonths(acc, txs, ['2027-01', '2027-02'])]).toEqual(['2027-01']);
   });
 });

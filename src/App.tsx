@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  addMonths, addMonthsToYm, balanceOn, dailyBalances, expandMovements, findShortage,
+  addMonths, addMonthsToYm, balanceOn, dailyBalances, expandMovements, findShortage, negativeMonths,
   JAPAN_HOLIDAY_RULES, WEEKDAY_NAMES, amountForDate, describeHolidayRule, generateOccurrences,
   holidayListForYear, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
   previewAmountRevision, previewBulkImport, previewTermination, reviseTransactionAmounts,
@@ -270,6 +270,7 @@ export default function App() {
             onEdit={(t) => { setEditingTx(t); setView(t.kind === 'transfer' ? 'transfer' : 'entry'); }} />}
         {view === 'monthly' && (
           <MonthlyView accounts={accounts} txs={txs} monthly={monthly}
+            onOpenMonth={(ym) => { setDailyYm(ym); setView('daily'); }}
             onEdit={(t) => { setEditingTx(t); setView(t.kind === 'transfer' ? 'transfer' : 'entry'); }} />
         )}
 
@@ -419,11 +420,16 @@ function BalanceChart({ months, values }: { months: string[]; values: number[] }
   );
 }
 
-function MonthlyView({ accounts, txs, monthly, onEdit }: {
+function MonthlyView({ accounts, txs, monthly, onEdit, onOpenMonth }: {
   accounts: Account[]; txs: Transaction[];
   monthly: ReturnType<typeof monthlySummaries>;
   onEdit: (t: Transaction) => void;
+  onOpenMonth: (ym: string) => void;
 }) {
+  const negative = useMemo(
+    () => negativeMonths(accounts, txs, monthly.map((m) => m.ym)),
+    [accounts, txs, monthly],
+  );
   const [openKey, setOpenKey] = useState<string | null>(null);
   const breakdown = useMemo(() => {
     const txById = new Map(txs.map((t) => [t.id, t]));
@@ -492,7 +498,10 @@ function MonthlyView({ accounts, txs, monthly, onEdit }: {
         <thead><tr><th>月</th><th>収入</th><th>支出</th><th>差し引き</th><th>月末残高</th></tr></thead>
         <tbody>{monthly.map((m) => (
           <tr key={m.ym}>
-            <td>{m.ym}</td>
+            <td><button className="month-link" onClick={() => onOpenMonth(m.ym)}
+              aria-label={`${m.ym}の日別残高を開く`}>{m.ym}</button>
+              {negative.has(m.ym) && <span className="negative-mark"
+                title="この月の中で、どこかの口座の残高がマイナスになる日があります">！</span>}</td>
             <td>{cell(m.ym, 'income', m.incomeYen)}</td>
             <td>{cell(m.ym, 'expense', -m.expenseYen)}</td>
             <td>{signed(m.netYen)}</td>
@@ -504,6 +513,7 @@ function MonthlyView({ accounts, txs, monthly, onEdit }: {
         収入・支出の金額にマウスを乗せる（スマホではタップする）と内訳が吹き出しで出ます。
         背景が白い行は確定・実績、薄いピンクの行は未確定（見込み・概算）です。
         内訳が1件の行はクリックで編集できます。口座間の振替は収入・支出に含めません。
+        年月の後ろの「！」は、その月の中でどこかの口座がマイナスになる日がある印です。年月の文字をクリックすると、その月の日別残高へ移動します。
       </p>
       <p className="sub">修繕積立金は別枠累計として表示し、口座残高には含めません。</p>
     </>

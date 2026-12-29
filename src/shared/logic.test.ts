@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries, negativeMonths } from './balance';
+import { balanceOn, dailyBalances, expandMovements, findShortage, hasNegativeBalance, monthlySummaries, negativeMonths } from './balance';
 import { todayTokyo } from './dates';
 import { simulateLoan } from './loan';
 import {
@@ -455,6 +455,14 @@ describe('todayTokyo', () => {
     // 2027-01-01 00:30 JST = 2026-12-31 15:30 UTC
     expect(todayTokyo(new Date('2026-12-31T15:30:00Z'))).toBe('2027-01-01');
     expect(todayTokyo(new Date('2026-12-31T14:59:00Z'))).toBe('2026-12-31');
+  });
+});
+
+describe('hasNegativeBalance', () => {
+  it('is true only when some balance is below zero', () => {
+    expect(hasNegativeBalance([1000, -1, 500])).toBe(true);
+    expect(hasNegativeBalance([0, 1000])).toBe(false);
+    expect(hasNegativeBalance([])).toBe(false);
   });
 });
 

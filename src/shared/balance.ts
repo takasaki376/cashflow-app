@@ -93,6 +93,11 @@ export function monthlySummaries(
   return rows;
 }
 
+/** True when any account's end-of-day balance is below zero. */
+export function hasNegativeBalance(balanceYenList: number[]): boolean {
+  return balanceYenList.some((balanceYen) => balanceYen < 0);
+}
+
 /** Months (YYYY-MM) in which some account's end-of-day balance goes negative. */
 export function negativeMonths(accounts: Account[], transactions: Transaction[], yms: string[]): Set<string> {
   const wanted = new Set(yms);

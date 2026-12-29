@@ -112,6 +112,9 @@ th { color: #77817a; font-weight: 600; }
 .tx-popover-item { display: flex; justify-content: space-between; gap: 16px; width: 100%; border: 0; background: none; padding: 6px 8px; font: inherit; cursor: pointer; border-radius: 8px; text-align: left; }
 .tx-popover-item:hover { background: #f6f1e7; }
 .daily-all .daily-date.holiday { color: #c0392b; font-weight: 700; }
+/* A day where some account's balance is negative: pink row (darker than the unconfirmed #fdeef2). */
+.daily-all tbody tr.negative-day td { background: #f9cfda; }
+.daily-all tbody tr.negative-day .daily-date { background: #f9cfda; }
 .tx-popover-item.unconfirmed { background: #fdeef2; }
 .tx-popover-item.unconfirmed:hover { background: #fbdfe8; }
 .monthly-popover { min-width: 300px; max-height: 340px; overflow-y: auto; }

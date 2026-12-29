@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  addMonths, addMonthsToYm, balanceOn, dailyBalances, expandMovements, findShortage, negativeMonths,
+  addMonths, addMonthsToYm, balanceOn, dailyBalances, expandMovements, findShortage, hasNegativeBalance, negativeMonths,
   JAPAN_HOLIDAY_RULES, WEEKDAY_NAMES, amountForDate, describeHolidayRule, generateOccurrences,
   holidayListForYear, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
   previewAmountRevision, previewBulkImport, previewTermination, reviseTransactionAmounts,
@@ -748,7 +748,7 @@ function DailyView({ accounts, txs, demoMode, ym, setYm, goTransfer, onEdit }: {
           </tr>
         </thead>
         <tbody>{rows.map((r) => (
-          <tr key={r.date}>
+          <tr key={r.date} className={hasNegativeBalance(r.cells.map((c) => c.balanceYen)) ? 'negative-day' : undefined}>
             <td className={`daily-date${weekday(r.date) === 0 || holidayNames.has(r.date) ? ' holiday' : ''}`}
               title={holidayNames.get(r.date)}>
               {Number(r.date.slice(8))}日({WEEKDAY_NAMES[weekday(r.date)]})
@@ -789,6 +789,7 @@ function DailyView({ accounts, txs, demoMode, ym, setYm, goTransfer, onEdit }: {
       <p className="sub">
         入出金はその日の合計だけを表示します。金額にマウスを乗せる（スマホではタップする）と内訳が吹き出しで出て、
         内訳をクリックするとその回の金額と状態（確定・実績など）を編集できます。
+        ピンクの行は、その日にどこかの口座の残高がマイナスになる日です。
         休日に当たる予定は、項目ごとの設定で前営業日・翌営業日へずらして表示します。
       </p>
     </>

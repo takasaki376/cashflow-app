@@ -8,6 +8,7 @@ import {
 } from './holidays';
 import { generateOccurrences, isSameRecurrenceRule, planRegeneration, previewAmountRevision, previewTermination, reviseTransactionAmounts, terminateTransactions } from './recurrence';
 import { cycleDatesFor, isCardTerminated, parseUsageText, paymentNominalDateFor, plannedYenForCycle, previewBulkImport, summarizeCycle } from './card';
+import { taxChargesForPeriod, taxPaymentDate } from './tax';
 import type { Account, RecurrenceRule, Transaction } from './types';
 
 const account = (id: string, base = 500_000, min = 0): Account => ({
@@ -513,5 +514,43 @@ describe('simulateLoan', () => {
     const pre = simulateLoan(params, [{ ym: '2027-06', amountYen: 1000000 }]);
     expect(pre.endYm < base.endYm).toBe(true);
     expect(base.totalInterestYen - pre.totalInterestYen).toBeGreaterThan(500000);
+  });
+});
+
+describe('taxes', () => {
+  it('maps fiscal year installments to payment months across the year boundary', () => {
+    expect([1, 2, 3, 4].map((i) => taxPaymentDate('resident', 2026, i)))
+      .toEqual(['2026-06-01', '2026-08-01', '2026-10-01', '2027-01-01']);
+    expect([1, 2, 3, 4].map((i) => taxPaymentDate('property', 2026, i)))
+      .toEqual(['2026-05-01', '2026-07-01', '2026-12-01', '2027-02-01']);
+    expect([1, 2, 3].map((i) => taxPaymentDate('income', 2026, i)))
+      .toEqual(['2026-07-01', '2026-10-01', '2027-03-01']);
+    expect(taxPaymentDate('income', 2026, 4)).toBeNull();
+  });
+
+  it('stacks entered installments onto the selected card cycle only', () => {
+    const settings = [{ kind: 'resident' as const, cardId: 'card1' }, { kind: 'income' as const }];
+    const payments = [
+      { kind: 'resident' as const, fiscalYear: 2026, installment: 4, amountYen: 50_000 },
+      { kind: 'income' as const, fiscalYear: 2026, installment: 3, amountYen: 80_000 },
+    ];
+    // January 2027 cycle (closing Jan 31): resident FY2026 #4 lands here,
+    // so it is debited in February. Income tax has no card: not stacked.
+    const charges = taxChargesForPeriod(settings, payments, 'card1', '2027-01-01', '2027-01-31');
+    expect(charges).toHaveLength(1);
+    expect(charges[0]).toMatchObject({ date: '2027-01-01', forecastYen: 50_000 });
+    expect(charges[0].name).toContain('住民税');
+    // Other card / other period: nothing. Unentered installments: nothing.
+    expect(taxChargesForPeriod(settings, payments, 'card2', '2027-01-01', '2027-01-31')).toEqual([]);
+    expect(taxChargesForPeriod(settings, payments, 'card1', '2027-02-01', '2027-02-28')).toEqual([]);
+    expect(taxChargesForPeriod(settings, [], 'card1', '2026-01-01', '2027-12-31')).toEqual([]);
+  });
+
+  it('a payment-month charge is debited the following month', () => {
+    const terms = { closingDay: 31, paymentDay: 27, paymentMonthOffset: 1 };
+    const date = taxPaymentDate('property', 2026, 3)!; // 2026-12-01
+    const cycle = cycleDatesFor(terms, date);
+    expect(cycle.periodEnd).toBe('2026-12-31');
+    expect(paymentNominalDateFor(terms, cycle.periodEnd)).toBe('2027-01-27');
   });
 });

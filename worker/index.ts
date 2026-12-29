@@ -7,10 +7,11 @@ import {
   validateHolidayRule,
   generateOccurrences, isCardTerminated, isSameRecurrenceRule, lastDayOfMonth, merchantMatchesRule, monthlySummaries,
   occurrenceToTransaction, paymentNominalDateFor, planRegeneration, plannedYenForCycle,
-  previewAmountRevision, previewBulkImport, previewTermination, summarizeCycle, todayTokyo, usageDedupeKey,
+  previewAmountRevision, previewBulkImport, previewTermination, summarizeCycle, taxChargesForPeriod,
+  taxKindDef, todayTokyo, usageDedupeKey,
   type Account, type Card, type CardBillingCycle, type CardUsageItem, type HolidayException,
-  type HolidayRule, type RecurrenceRule, type RecurringCardCharge,
-  type Transaction,
+  type HolidayRule, type RecurrenceRule, type RecurringCardCharge, type TaxKind,
+  type TaxPayment, type TaxSetting, type Transaction,
 } from '../src/shared';
 
 const app = new Hono<{ Bindings: Env }>();
@@ -665,7 +666,27 @@ async function loadUsage(env: Env, cycleId: string): Promise<CardUsageItem[]> {
     occurrenceDate: (r.occurrence_date as string) ?? undefined,
   }));
 }
-/** Recurring charges (card_id rules) occurring in a billing period. */
+/** Tax settings and entered installment amounts. */
+async function loadTaxes(env: Env): Promise<{ settings: TaxSetting[]; payments: TaxPayment[] }> {
+  const settingRows = await all(env.DB, 'SELECT kind, card_id FROM tax_settings');
+  const paymentRows = await all(env.DB,
+    'SELECT kind, fiscal_year, installment, amount_yen FROM tax_payments ORDER BY kind, fiscal_year, installment');
+  return {
+    settings: settingRows.map((r) => ({
+      kind: String(r.kind) as TaxKind, cardId: (r.card_id as string) ?? undefined,
+    })),
+    payments: paymentRows.map((r) => ({
+      kind: String(r.kind) as TaxKind, fiscalYear: Number(r.fiscal_year),
+      installment: Number(r.installment), amountYen: Number(r.amount_yen),
+    })),
+  };
+}
+
+/**
+ * Recurring charges occurring in a billing period: card_id rules plus
+ * tax installments for this card. Both stack identically (定期分), so
+ * カード消込, the payment forecast and the payment rows stay in sync.
+ */
 async function recurringChargesForPeriod(
   env: Env, card: Card, periodStart: string, periodEnd: string,
 ): Promise<RecurringCardCharge[]> {
@@ -682,6 +703,8 @@ async function recurringChargesForPeriod(
       }
     }
   }
+  const taxes = await loadTaxes(env);
+  charges.push(...taxChargesForPeriod(taxes.settings, taxes.payments, card.id, periodStart, periodEnd));
   return charges.sort((a, b) => a.date.localeCompare(b.date));
 }
 async function cycleSummary(env: Env, cycle: CardBillingCycle, card: Card, usage?: CardUsageItem[]) {
@@ -1089,6 +1112,52 @@ app.post('/api/dismissed-shortages', async (c) => {
 app.delete('/api/dismissed-shortages', async (c) => {
   await run(c.env.DB, 'DELETE FROM dismissed_shortages');
   return c.json({ ok: true });
+});
+
+// ---------- taxes (card-paid, fixed payment months) ----------
+app.get('/api/taxes', async (c) => c.json(await loadTaxes(c.env)));
+app.put('/api/taxes', async (c) => {
+  const b: { settings?: TaxSetting[]; payments?: (TaxPayment & { amountYen: number | null })[] } =
+    await c.req.json().catch(() => ({}));
+  const settings = b.settings ?? [];
+  const payments = b.payments ?? [];
+  for (const s of settings) {
+    if (!taxKindDef(s.kind)) return c.json({ error: 'invalid_tax_kind', message: '税金の種類が不正です。' }, 400);
+    if (s.cardId && !(await loadCard(c.env, s.cardId))) {
+      return c.json({ error: 'card_not_found', message: '選択したカードが見つかりません。' }, 400);
+    }
+  }
+  for (const p of payments) {
+    const def = taxKindDef(p.kind);
+    if (!def || !Number.isInteger(p.fiscalYear) || p.fiscalYear < 2000 || p.fiscalYear > 2100
+      || !Number.isInteger(p.installment) || p.installment < 1 || p.installment > def.months.length
+      || (p.amountYen !== null && (!Number.isInteger(p.amountYen) || p.amountYen < 0))) {
+      return c.json({ error: 'invalid_tax_payment', message: '税金の金額入力が不正です。' }, 400);
+    }
+  }
+  const before = await loadTaxes(c.env);
+  const affectedCards = new Set<string>();
+  for (const s of before.settings) if (s.cardId) affectedCards.add(s.cardId);
+  for (const s of settings) if (s.cardId) affectedCards.add(s.cardId);
+  const statements = [
+    ...settings.map((s) => c.env.DB.prepare(
+      `INSERT INTO tax_settings (kind, card_id) VALUES (?,?)
+       ON CONFLICT (kind) DO UPDATE SET card_id=excluded.card_id`).bind(s.kind, s.cardId ?? null)),
+    // amountYen null / 0 clears the entry back to 未入力.
+    ...payments.filter((p) => p.amountYen === null || p.amountYen === 0).map((p) =>
+      c.env.DB.prepare('DELETE FROM tax_payments WHERE kind=? AND fiscal_year=? AND installment=?')
+        .bind(p.kind, p.fiscalYear, p.installment)),
+    ...payments.filter((p) => p.amountYen !== null && p.amountYen > 0).map((p) =>
+      c.env.DB.prepare(
+        `INSERT INTO tax_payments (kind, fiscal_year, installment, amount_yen) VALUES (?,?,?,?)
+         ON CONFLICT (kind, fiscal_year, installment) DO UPDATE SET amount_yen=excluded.amount_yen`)
+        .bind(p.kind, p.fiscalYear, p.installment, p.amountYen)),
+  ];
+  if (statements.length) await c.env.DB.batch(statements);
+  // Restack every card that had or now has a tax kind, so payment rows
+  // (日別残高・36か月) and カード消込 move together.
+  for (const cardId of affectedCards) await syncCardAfterRecurringChange(c.env, cardId);
+  return c.json(await loadTaxes(c.env));
 });
 
 // ---------- notifications ----------

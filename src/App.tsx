@@ -4,12 +4,12 @@ import {
   JAPAN_HOLIDAY_RULES, WEEKDAY_NAMES, amountForDate, describeHolidayRule, generateOccurrences,
   holidayListForYear, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
   previewAmountRevision, previewBulkImport, previewTermination, reviseTransactionAmounts,
-  monthsBetweenYm, simulateLoan, summarizeCycle, terminateTransactions, todayTokyo, validateHolidayException, validateHolidayRule, weekday,
+  monthsBetweenYm, simulateLoan, summarizeCycle, TAX_KINDS, taxPaymentDate, terminateTransactions, todayTokyo, validateHolidayException, validateHolidayRule, weekday,
   type Prepayment, type RateChange,
   type Account, type AmountRevisionPreview, type Card, type CardBillingCycle,
   type CardCycleSummary, type CardUsageItem, type HolidayEntry, type HolidayException,
-  type HolidayRule, type HolidayRuleType, type RecurrenceRule,
-  type TerminationPreview, type Transaction,
+  type HolidayRule, type HolidayRuleType, type RecurrenceRule, type TaxKind,
+  type TaxPayment, type TaxSetting, type TerminationPreview, type Transaction,
 } from './shared';
 import { demoAccounts, demoCard, demoNotifications, demoReferenceItems, demoTransactions, demoUsage, type DemoNotification } from './demoData';
 import { apiGet, apiSend } from './api';
@@ -21,7 +21,7 @@ type AmountRevisionResult = AmountRevisionPreview & {
     updatesDefault: boolean; updatedCycleCount: number;
   } | null;
 };
-type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'reference' | 'accounts' | 'holidays' | 'loan';
+type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'tax' | 'reference' | 'accounts' | 'holidays' | 'loan';
 const yen = (n: number) => `${n < 0 ? '-' : ''}${Math.abs(n).toLocaleString()}円`;
 const signed = (n: number) => `${n > 0 ? '+' : ''}${yen(n)}`;
 const todayIso = () => todayTokyo();
@@ -38,7 +38,8 @@ const NAV: { id: View; label: string }[] = [
   { id: 'home', label: 'ホーム' }, { id: 'daily', label: '日別残高' },
   { id: 'monthly', label: '36か月' }, { id: 'card', label: 'カード消込' },
   { id: 'transfer', label: '振替入力' }, { id: 'entry', label: '入出金入力' },
-  { id: 'rules', label: '定期ルール' }, { id: 'accounts', label: '口座管理' },
+  { id: 'rules', label: '定期ルール' }, { id: 'tax', label: '税金' },
+  { id: 'accounts', label: '口座管理' },
   { id: 'holidays', label: '休日条件' },
   { id: 'reference', label: '参考情報' },
   { id: 'notice', label: '通知' }, { id: 'loan', label: '住宅ローン' },
@@ -313,6 +314,9 @@ export default function App() {
             onGenerated={(rows) => setTxs((prev) => [...prev, ...rows])}
             onReplaceTxs={setTxs}
             onReload={reloadTxsAndCards} />
+        )}
+        {view === 'tax' && (
+          <TaxView demoMode={demoMode} notify={setMessage} onReload={reloadTxsAndCards} />
         )}
         {view === 'accounts' && (
           <AccountManager accounts={accounts} demoMode={demoMode} notify={setMessage}
@@ -2212,6 +2216,149 @@ function HolidayManager({ demoMode, notify, onChanged }: {
           </div>
         ))}
       </section>
+    </>
+  );
+}
+
+/**
+ * Taxes paid by card on fixed months, separate from recurrence rules.
+ * Amounts are entered per fiscal year and installment (estimates first,
+ * overwritten when the notice arrives). Each installment stacks onto the
+ * selected card like a fixed recurring charge in its payment month, so
+ * it is debited the following month; no bank row is created for the tax
+ * itself.
+ */
+function TaxView({ demoMode, notify, onReload }: {
+  demoMode: boolean; notify: (m: string) => void; onReload: () => Promise<void>;
+}) {
+  const currentYear = Number(todayIso().slice(0, 4));
+  const years = [currentYear - 1, currentYear, currentYear + 1, currentYear + 2, currentYear + 3];
+  const [cards, setCards] = useState<Card[]>([]);
+  const [cardByKind, setCardByKind] = useState<Partial<Record<TaxKind, string>>>({});
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const key = (kind: TaxKind, fy: number, inst: number) => `${kind}|${fy}|${inst}`;
+
+  useEffect(() => {
+    if (demoMode) { setLoaded(true); return; }
+    (async () => {
+      try {
+        const [cardRows, taxes] = await Promise.all([
+          apiGet<Card[]>('/api/cards'),
+          apiGet<{ settings: TaxSetting[]; payments: TaxPayment[] }>('/api/taxes'),
+        ]);
+        setCards(cardRows);
+        const byKind: Partial<Record<TaxKind, string>> = {};
+        for (const def of TAX_KINDS) {
+          const setting = taxes.settings.find((s) => s.kind === def.kind);
+          // Default to the first card; an explicit 未選択 stays unstacked.
+          byKind[def.kind] = setting ? (setting.cardId ?? '') : (cardRows[0]?.id ?? '');
+        }
+        setCardByKind(byKind);
+        const next: Record<string, string> = {};
+        for (const p of taxes.payments) next[key(p.kind, p.fiscalYear, p.installment)] = String(p.amountYen);
+        setDraft(next);
+        setLoaded(true);
+      } catch (e) {
+        notify(`税金を読み込めませんでした：${e instanceof Error ? e.message : '不明なエラー'}`);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [demoMode]);
+
+  async function save() {
+    const payments: { kind: TaxKind; fiscalYear: number; installment: number; amountYen: number | null }[] = [];
+    for (const def of TAX_KINDS) {
+      for (const fy of years) {
+        for (let inst = 1; inst <= def.months.length; inst++) {
+          const raw = (draft[key(def.kind, fy, inst)] ?? '').trim();
+          if (raw === '') { payments.push({ kind: def.kind, fiscalYear: fy, installment: inst, amountYen: null }); continue; }
+          const amount = parseYen(raw);
+          if (!Number.isInteger(amount) || amount < 0) {
+            notify(`${def.name} ${fy}年度 第${inst}回の金額が読み取れません。数字で入力してください（入力内容は保持されています）。`);
+            return;
+          }
+          payments.push({ kind: def.kind, fiscalYear: fy, installment: inst, amountYen: amount });
+        }
+      }
+    }
+    if (demoMode) { notify('デモモードでは税金は保存されません。'); return; }
+    setSaving(true);
+    try {
+      await apiSend('/api/taxes', 'PUT', {
+        settings: TAX_KINDS.map((def) => ({ kind: def.kind, cardId: cardByKind[def.kind] || null })),
+        payments,
+      });
+      await onReload();
+      notify('税金を保存しました。支払い月のカード定期分に積み上がり、翌月の引き落とし・日別残高・36か月に反映されています。');
+    } catch (e) {
+      // Keep the draft as-is so nothing typed is lost.
+      notify(`税金を保存できませんでした：${e instanceof Error ? e.message : '不明なエラー'}（入力内容は保持されています）`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <>
+      <header className="top">
+        <div><h1>税金</h1>
+          <div className="sub">支払い月は固定です。年度ごと・支払い回ごとに金額を入力してください。見込みで入れておき、通知が来たら上書きできます。空欄の回は未入力として計上されません。</div>
+        </div>
+        <button className="btn" disabled={!loaded || saving} onClick={() => void save()}>
+          {saving ? '保存中…' : '保存する'}
+        </button>
+      </header>
+      <section className="card">
+        <p className="sub">支払いはカード払いとして、支払い月のカード定期分に積み上がり、翌月に引き落とされます。銀行口座からの出金としては別に計上しません。カードが未選択の税金は積み上げ対象外です。</p>
+      </section>
+      {TAX_KINDS.map((def) => (
+        <section className="card" key={def.kind}>
+          <h2>{def.name}</h2>
+          <div className="field"><label>支払いカード</label>
+            <select value={cardByKind[def.kind] ?? ''}
+              onChange={(e) => setCardByKind((prev) => ({ ...prev, [def.kind]: e.target.value }))}>
+              <option value="">未選択（積み上げ対象外）</option>
+              {cards.map((card) => <option key={card.id} value={card.id}>{card.name}</option>)}
+            </select>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>年度</th>
+                {def.months.map((m, i) => (
+                  <th key={i}>第{i + 1}回（{m.yearOffset ? '翌年' : ''}{m.month}月）</th>
+                ))}
+                <th>年間合計</th></tr></thead>
+              <tbody>
+                {years.map((fy) => {
+                  const total = def.months.reduce((sum, _m, i) => {
+                    const amount = parseYen((draft[key(def.kind, fy, i + 1)] ?? '').trim());
+                    return sum + (Number.isInteger(amount) && amount > 0 ? amount : 0);
+                  }, 0);
+                  return (
+                    <tr key={fy}><td>{fy}年度</td>
+                      {def.months.map((_m, i) => (
+                        <td key={i}>
+                          <input inputMode="numeric" placeholder="未入力"
+                            aria-label={`${def.name} ${fy}年度 第${i + 1}回（${taxPaymentDate(def.kind, fy, i + 1)?.slice(0, 7)}支払い）`}
+                            value={draft[key(def.kind, fy, i + 1)] ?? ''}
+                            onChange={(e) => setDraft((prev) => ({ ...prev, [key(def.kind, fy, i + 1)]: e.target.value }))}
+                            style={{ width: 120, padding: '8px 10px', border: '1px solid #ddd4c6', borderRadius: 10 }} />
+                        </td>
+                      ))}
+                      <td><b className="amt">{total > 0 ? yen(total) : '—'}</b></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      ))}
+      <button className="btn wide" disabled={!loaded || saving} onClick={() => void save()}>
+        {saving ? '保存中…' : '保存する'}
+      </button>
     </>
   );
 }

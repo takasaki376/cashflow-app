@@ -4,7 +4,8 @@ import {
   JAPAN_HOLIDAY_RULES, WEEKDAY_NAMES, amountForDate, describeHolidayRule, generateOccurrences,
   holidayListForYear, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
   previewAmountRevision, previewBulkImport, previewTermination, reviseTransactionAmounts,
-  summarizeCycle, terminateTransactions, todayTokyo, validateHolidayException, validateHolidayRule, weekday,
+  monthsBetweenYm, simulateLoan, summarizeCycle, terminateTransactions, todayTokyo, validateHolidayException, validateHolidayRule, weekday,
+  type Prepayment, type RateChange,
   type Account, type AmountRevisionPreview, type Card, type CardBillingCycle,
   type CardCycleSummary, type CardUsageItem, type HolidayEntry, type HolidayException,
   type HolidayRule, type HolidayRuleType, type RecurrenceRule,
@@ -20,7 +21,7 @@ type AmountRevisionResult = AmountRevisionPreview & {
     updatesDefault: boolean; updatedCycleCount: number;
   } | null;
 };
-type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'reference' | 'accounts' | 'holidays';
+type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'reference' | 'accounts' | 'holidays' | 'loan';
 const yen = (n: number) => `${n < 0 ? '-' : ''}${Math.abs(n).toLocaleString()}円`;
 const signed = (n: number) => `${n > 0 ? '+' : ''}${yen(n)}`;
 const todayIso = () => todayTokyo();
@@ -40,7 +41,7 @@ const NAV: { id: View; label: string }[] = [
   { id: 'rules', label: '定期ルール' }, { id: 'accounts', label: '口座管理' },
   { id: 'holidays', label: '休日条件' },
   { id: 'reference', label: '参考情報' },
-  { id: 'notice', label: '通知' },
+  { id: 'notice', label: '通知' }, { id: 'loan', label: '住宅ローン' },
 ];
 
 export default function App() {
@@ -274,6 +275,7 @@ export default function App() {
             onEdit={(t) => { setEditingTx(t); setView(t.kind === 'transfer' ? 'transfer' : 'entry'); }} />
         )}
 
+        {view === 'loan' && <LoanView />}
         {view === 'card' && (
           <CardView usage={usage} setUsage={setUsage} demoMode={demoMode} notify={setMessage}
             goRules={() => setView('rules')}
@@ -519,6 +521,148 @@ function MonthlyView({ accounts, txs, monthly, onEdit, onOpenMonth }: {
     </>
   );
 }
+
+interface LoanSettings {
+  monthlyPrincipal: string; bonusPrincipal: string; startYm: string; termYears: string;
+  bonusMonths: string; rates: RateChange[]; prepayments: { ym: string; amount: string }[];
+}
+const DEFAULT_LOAN: LoanSettings = {
+  monthlyPrincipal: '73000000', bonusPrincipal: '7000000', startYm: '2026-05', termYears: '35',
+  bonusMonths: '1,7',
+  rates: [{ fromYm: '2026-05', annualRatePercent: 0.64 }, { fromYm: '2027-02', annualRatePercent: 1.34 }],
+  prepayments: [],
+};
+
+function LoanView() {
+  const [settings, setSettings] = useState<LoanSettings>(() => {
+    try {
+      const saved = localStorage.getItem('cashflow-loan');
+      return saved ? { ...DEFAULT_LOAN, ...JSON.parse(saved) } : DEFAULT_LOAN;
+    } catch { return DEFAULT_LOAN; }
+  });
+  const update = (next: LoanSettings) => {
+    setSettings(next);
+    localStorage.setItem('cashflow-loan', JSON.stringify(next));
+  };
+  const params = {
+    monthlyPrincipalYen: parseYen(settings.monthlyPrincipal) || 0,
+    bonusPrincipalYen: parseYen(settings.bonusPrincipal) || 0,
+    startYm: settings.startYm,
+    termYears: Number(settings.termYears) || 35,
+    bonusMonths: settings.bonusMonths.split(/[,、]/).map((v) => Number(v.trim())).filter((v) => v >= 1 && v <= 12),
+    rates: settings.rates,
+  };
+  const prepayments: Prepayment[] = settings.prepayments
+    .filter((p) => p.ym && parseYen(p.amount) > 0)
+    .map((p) => ({ ym: p.ym, amountYen: parseYen(p.amount) }));
+  const base = useMemo(() => simulateLoan(params), [JSON.stringify(params)]);
+  const withPrepay = useMemo(() => simulateLoan(params, prepayments), [JSON.stringify(params), JSON.stringify(prepayments)]);
+  const shown = prepayments.length ? withPrepay : base;
+  const savedInterest = base.totalInterestYen - withPrepay.totalInterestYen;
+  const shortened = monthsBetweenYm(withPrepay.endYm, base.endYm);
+  const todayYm = todayIso().slice(0, 7);
+  const currentRow = [...shown.rows].reverse().find((r) => r.ym <= todayYm);
+  const nextRow = shown.rows.find((r) => r.ym > todayYm);
+  const yearly = useMemo(() => {
+    const map = new Map<string, { payment: number; interest: number; principal: number; balance: number }>();
+    for (const r of shown.rows) {
+      const y = r.ym.slice(0, 4);
+      const row = map.get(y) ?? { payment: 0, interest: 0, principal: 0, balance: 0 };
+      row.payment += r.monthlyPaymentYen + r.bonusPaymentYen + r.prepaymentYen;
+      row.interest += r.interestYen;
+      row.principal += r.principalYen;
+      row.balance = r.balanceYen;
+      map.set(y, row);
+    }
+    return [...map.entries()];
+  }, [shown]);
+
+  return (
+    <>
+      <header className="top"><div><h1>住宅ローン返済予定</h1>
+        <div className="sub">金利が変わるたびに返済額を再計算します（5年ルールなし）。繰上返済は期間短縮型です。</div></div></header>
+      <section className="grid g2">
+        <div className="card"><h2>借入条件</h2>
+          <div className="field"><label>毎月返済分の元本</label>
+            <input inputMode="numeric" value={settings.monthlyPrincipal}
+              onChange={(e) => update({ ...settings, monthlyPrincipal: e.target.value })} /></div>
+          <div className="field"><label>ボーナス払い分の元本</label>
+            <input inputMode="numeric" value={settings.bonusPrincipal}
+              onChange={(e) => update({ ...settings, bonusPrincipal: e.target.value })} /></div>
+          <div className="field"><label>返済開始（年月）</label>
+            <input type="month" value={settings.startYm}
+              onChange={(e) => update({ ...settings, startYm: e.target.value })} /></div>
+          <div className="field"><label>返済期間（年）</label>
+            <input inputMode="numeric" value={settings.termYears}
+              onChange={(e) => update({ ...settings, termYears: e.target.value })} /></div>
+          <div className="field"><label>ボーナス払いの月（カンマ区切り）</label>
+            <input value={settings.bonusMonths}
+              onChange={(e) => update({ ...settings, bonusMonths: e.target.value })} /></div>
+          <h2>金利</h2>
+          {settings.rates.map((r, i) => (
+            <div className="row" key={i} style={{ gap: 8 }}>
+              <input type="month" value={r.fromYm} aria-label="適用開始年月"
+                onChange={(e) => update({ ...settings, rates: settings.rates.map((x, j) => j === i ? { ...x, fromYm: e.target.value } : x) })} />
+              <input inputMode="decimal" value={r.annualRatePercent} aria-label="年利（％）" style={{ width: 90 }}
+                onChange={(e) => update({ ...settings, rates: settings.rates.map((x, j) => j === i ? { ...x, annualRatePercent: Number(e.target.value) || 0 } : x) })} />
+              <span>％〜</span>
+              {settings.rates.length > 1 && <button className="btn ghost" onClick={() =>
+                update({ ...settings, rates: settings.rates.filter((_, j) => j !== i) })}>削除</button>}
+            </div>
+          ))}
+          <button className="btn ghost" onClick={() => update({ ...settings,
+            rates: [...settings.rates, { fromYm: todayYm, annualRatePercent: settings.rates[settings.rates.length - 1]?.annualRatePercent ?? 0 }] })}>
+            ＋ 金利変更を追加</button>
+        </div>
+        <div className="card"><h2>繰上返済（期間短縮型）</h2>
+          {settings.prepayments.map((p, i) => (
+            <div className="row" key={i} style={{ gap: 8 }}>
+              <input type="month" value={p.ym} aria-label="繰上返済の年月"
+                onChange={(e) => update({ ...settings, prepayments: settings.prepayments.map((x, j) => j === i ? { ...x, ym: e.target.value } : x) })} />
+              <input inputMode="numeric" value={p.amount} aria-label="繰上返済額" placeholder="例：1000000"
+                onChange={(e) => update({ ...settings, prepayments: settings.prepayments.map((x, j) => j === i ? { ...x, amount: e.target.value } : x) })} />
+              <button className="btn ghost" onClick={() =>
+                update({ ...settings, prepayments: settings.prepayments.filter((_, j) => j !== i) })}>削除</button>
+            </div>
+          ))}
+          <button className="btn ghost" onClick={() => update({ ...settings,
+            prepayments: [...settings.prepayments, { ym: todayYm, amount: '1000000' }] })}>
+            ＋ 繰上返済を追加</button>
+          <p className="sub">繰上返済額は、毎月返済分とボーナス払い分へ残高の割合で充当する前提で計算します。手数料は含みません。</p>
+          <h2>計算結果{prepayments.length ? '（繰上返済あり）' : ''}</h2>
+          <div className="row"><span>毎月の返済額（現在の金利）</span><b>{yen(shown.monthlyPaymentYen)}</b></div>
+          <div className="row"><span>ボーナス払い額（現在の金利）</span><b>{yen(shown.bonusPaymentYen)}</b></div>
+          {currentRow && <div className="row"><span>残高（{currentRow.ym}支払い後）</span><b>{yen(currentRow.balanceYen)}</b></div>}
+          {nextRow && <div className="row"><span>次回支払い（{nextRow.ym}）</span>
+            <b>{yen(nextRow.monthlyPaymentYen + nextRow.bonusPaymentYen)}</b></div>}
+          <div className="row"><span>完済予定</span><b>{shown.endYm}</b></div>
+          <div className="row"><span>利息の合計</span><b>{yen(shown.totalInterestYen)}</b></div>
+          <div className="row"><span>支払いの合計</span><b>{yen(shown.totalPaymentYen)}</b></div>
+          {prepayments.length > 0 && (
+            <>
+              <div className="row"><span>繰上返済の合計</span>
+                <b>{yen(prepayments.reduce((s, p) => s + p.amountYen, 0))}</b></div>
+              <div className="row"><span>利息の削減額</span><b>{yen(savedInterest)}</b></div>
+              <div className="row"><span>短縮期間</span>
+                <b>{Math.floor(shortened / 12)}年{shortened % 12}か月（{base.endYm} → {withPrepay.endYm}）</b></div>
+            </>
+          )}
+        </div>
+      </section>
+      <section className="card table-wrap"><h2>年ごとの返済予定{prepayments.length ? '（繰上返済あり）' : ''}</h2>
+        <table>
+          <thead><tr><th>年</th><th>支払い合計</th><th>うち利息</th><th>うち元本</th><th>年末残高</th></tr></thead>
+          <tbody>{yearly.map(([y, r]) => (
+            <tr key={y}><td>{y}年</td><td>{yen(r.payment)}</td><td>{yen(r.interest)}</td>
+              <td>{yen(r.principal)}</td><td><b>{yen(r.balance)}</b></td></tr>
+          ))}</tbody>
+        </table>
+      </section>
+      <p className="sub">銀行の計算方法（日割り・端数処理など）により、実際の返済額・残高とは数円〜数百円程度ずれる場合があります。</p>
+    </>
+  );
+}
+
 
 function DailyView({ accounts, txs, demoMode, ym, setYm, goTransfer, onEdit }: {
   accounts: Account[]; txs: Transaction[]; demoMode: boolean; ym: string; setYm: (v: string) => void;

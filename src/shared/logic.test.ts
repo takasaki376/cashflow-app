@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries, negativeMonths } from './balance';
 import { todayTokyo } from './dates';
+import { simulateLoan } from './loan';
 import {
   BusinessCalendar, JAPAN_HOLIDAY_RULES, describeHolidayRule, equinoxDay, holidayListForYear,
   holidaySetForYear, validateHolidayException, validateHolidayRule,
@@ -465,5 +466,26 @@ describe('negativeMonths', () => {
       { id: 't2', kind: 'income' as const, accountId: 'a', name: 'y', amountYen: 2000, scheduledDate: '2027-01-25', status: 'forecast' as const },
     ];
     expect([...negativeMonths(acc, txs, ['2027-01', '2027-02'])]).toEqual(['2027-01']);
+  });
+});
+
+describe('simulateLoan', () => {
+  const params = {
+    monthlyPrincipalYen: 73000000, bonusPrincipalYen: 7000000, startYm: '2026-05',
+    termYears: 35, bonusMonths: [1, 7],
+    rates: [{ fromYm: '2026-05', annualRatePercent: 0.64 }, { fromYm: '2027-02', annualRatePercent: 1.34 }],
+  };
+  it('recalculates the payment when the rate changes and ends in 35 years', () => {
+    const r = simulateLoan(params);
+    expect(r.rows[0].monthlyPaymentYen).toBe(194048);
+    expect(r.rows.find((x) => x.ym === '2027-02')?.monthlyPaymentYen).toBeGreaterThan(194048);
+    expect(r.endYm).toBe('2061-04');
+    expect(r.rows[r.rows.length - 1].balanceYen).toBe(0);
+  });
+  it('prepayment shortens the term and saves interest', () => {
+    const base = simulateLoan(params);
+    const pre = simulateLoan(params, [{ ym: '2027-06', amountYen: 1000000 }]);
+    expect(pre.endYm < base.endYm).toBe(true);
+    expect(base.totalInterestYen - pre.totalInterestYen).toBeGreaterThan(500000);
   });
 });

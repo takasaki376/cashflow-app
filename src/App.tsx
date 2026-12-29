@@ -119,13 +119,17 @@ export default function App() {
 
   const unread = notifications.filter((n) => !n.isRead).length;
   const horizon = addMonths(todayIso(), 36);
-  const allShortages = useMemo(
-    () => accounts.map((a) => ({ account: a, shortage: findShortage(a, txs, horizon) })).filter((s) => s.shortage),
-    [accounts, txs, horizon],
+  // One warning per account: the earliest breach outside confirmed months,
+  // so confirming a month surfaces the next shortage month for that account.
+  const shortages = useMemo(
+    () => accounts.map((a) => ({
+      account: a,
+      shortage: findShortage(a, txs, horizon,
+        dismissedShortages.filter((d) => d.accountId === a.id).map((d) => d.ym)),
+    })).filter((s) => s.shortage),
+    [accounts, txs, horizon, dismissedShortages],
   );
-  const shortages = allShortages.filter(({ account, shortage }) => shortage
-    && !dismissedShortages.some((d) => d.accountId === account.id && d.ym === shortage.firstBelowDate.slice(0, 7)));
-  const dismissedCount = allShortages.length - shortages.length;
+  const dismissedCount = dismissedShortages.filter((d) => accounts.some((a) => a.id === d.accountId)).length;
   const monthly = useMemo(() => monthlySummaries(accounts, txs, todayIso().slice(0, 7), 36), [accounts, txs]);
   const cardSummary = demoMode
     ? summarizeCycle(demoCard.plannedYen, usage)

@@ -118,11 +118,19 @@ export function negativeMonths(accounts: Account[], transactions: Transaction[],
 
 export interface Shortage { accountId: string; firstBelowDate: ISODate; balanceYen: number; shortageYen: number; lowestDate: ISODate; lowestBalanceYen: number }
 
-export function findShortage(account: Account, transactions: Transaction[], to: ISODate): Shortage | null {
+/** Earliest minimum-balance breach outside the dismissed (confirmed) months. */
+export function findShortage(
+  account: Account,
+  transactions: Transaction[],
+  to: ISODate,
+  dismissedYms: Iterable<string> = [],
+): Shortage | null {
+  const dismissed = new Set(dismissedYms);
   const daily = dailyBalances(account, transactions, to);
   let lowest: DailyBalance | null = null;
   let firstBelow: DailyBalance | null = null;
   for (const row of daily) {
+    if (dismissed.has(row.date.slice(0, 7))) continue;
     if (!lowest || row.balanceYen < lowest.balanceYen) lowest = row;
     if (!firstBelow && row.balanceYen < account.minimumBalanceYen) firstBelow = row;
   }

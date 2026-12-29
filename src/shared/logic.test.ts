@@ -65,6 +65,24 @@ describe('balance calculation', () => {
     expect(shortage?.firstBelowDate).toBe('2027-01-10');
     expect(shortage?.shortageYen).toBe(30_000);
   });
+
+  it('skips dismissed months and surfaces the next shortage month', () => {
+    const a = account('a', 100_000, 50_000);
+    const txs = [
+      tx({ accountId: 'a', scheduledDate: '2027-01-10', amountYen: 80_000 }),
+      tx({ kind: 'income', accountId: 'a', scheduledDate: '2027-02-01', amountYen: 200_000 }),
+      tx({ accountId: 'a', scheduledDate: '2027-05-27', amountYen: 240_000 }),
+    ];
+    // Without dismissals the earliest breach (January) is reported.
+    expect(findShortage(a, txs, '2027-12-31')?.firstBelowDate).toBe('2027-01-10');
+    // Confirming January surfaces the May breach for the same account.
+    const next = findShortage(a, txs, '2027-12-31', ['2027-01']);
+    expect(next?.firstBelowDate).toBe('2027-05-27');
+    expect(next?.shortageYen).toBe(70_000);
+    // Confirming every breach month leaves no warning.
+    expect(findShortage(a, txs, '2027-12-31', ['2027-01', '2027-05', '2027-06', '2027-07',
+      '2027-08', '2027-09', '2027-10', '2027-11', '2027-12'])).toBeNull();
+  });
 });
 
 describe('business calendar', () => {

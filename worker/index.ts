@@ -1286,7 +1286,9 @@ app.get('/api/dashboard', async (c) => {
   const accounts = await loadAccounts(c.env);
   const txs = await loadTransactions(c.env);
   const horizon = addMonths(today(), 36);
-  const shortages = accounts.map((a) => findShortage(a, txs, horizon)).filter(Boolean);
+  const dismissed = await all(c.env.DB, 'SELECT account_id, ym FROM dismissed_shortages');
+  const shortages = accounts.map((a) => findShortage(a, txs, horizon,
+    dismissed.filter((d) => String(d.account_id) === a.id).map((d) => String(d.ym)))).filter(Boolean);
   const monthly = monthlySummaries(accounts, txs, today().slice(0, 7), 36);
   const upcoming = txs.filter((t) => t.scheduledDate >= today()).slice(0, 10);
   const unread = await first(c.env.DB, 'SELECT COUNT(*) AS n FROM notifications WHERE is_read=0');
@@ -1312,11 +1314,17 @@ async function scheduled(env: Env): Promise<void> {
   const accounts = await loadAccounts(env);
   const txs = await loadTransactions(env);
   const horizon = addMonths(today(), 36);
+  const dismissed = await all(env.DB, 'SELECT account_id, ym FROM dismissed_shortages');
   for (const account of accounts) {
-    const shortage = findShortage(account, txs, horizon);
+    const shortage = findShortage(account, txs, horizon,
+      dismissed.filter((d) => String(d.account_id) === account.id).map((d) => String(d.ym)));
     const state = await first(env.DB, 'SELECT * FROM notification_states WHERE account_id=?', account.id);
     if (shortage) {
+      // A different breach month (e.g. the next month after the previous
+      // one was confirmed/dismissed) is a new warning; within the same
+      // month, only an earlier date or a larger shortage re-notifies.
       const isNewOrWorse = !state || state.resolved_at
+        || shortage.firstBelowDate.slice(0, 7) !== String(state.first_below_date).slice(0, 7)
         || shortage.firstBelowDate < String(state.first_below_date)
         || shortage.shortageYen > Number(state.shortage_yen ?? 0);
       if (isNewOrWorse) {

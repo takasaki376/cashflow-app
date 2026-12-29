@@ -649,6 +649,18 @@ function LoanView() {
           )}
         </div>
       </section>
+      <section className="card table-wrap"><h2>直近12か月の返済予定{prepayments.length ? '（繰上返済あり）' : ''}</h2>
+        <table>
+          <thead><tr><th>年月</th><th>金利</th><th>毎月返済</th><th>ボーナス払い</th><th>うち利息</th><th>うち元本</th><th>残高</th></tr></thead>
+          <tbody>{shown.rows.filter((r) => r.ym >= todayYm).slice(0, 12).map((r) => (
+            <tr key={r.ym}><td>{r.ym}</td><td>{r.annualRatePercent}％</td>
+              <td>{yen(r.monthlyPaymentYen)}</td>
+              <td>{r.bonusPaymentYen ? yen(r.bonusPaymentYen) : '—'}</td>
+              <td>{yen(r.interestYen)}</td><td>{yen(r.principalYen)}</td>
+              <td><b>{yen(r.balanceYen)}</b></td></tr>
+          ))}</tbody>
+        </table>
+      </section>
       <section className="card table-wrap"><h2>年ごとの返済予定{prepayments.length ? '（繰上返済あり）' : ''}</h2>
         <table>
           <thead><tr><th>年</th><th>支払い合計</th><th>うち利息</th><th>うち元本</th><th>年末残高</th></tr></thead>

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { balanceOn, dailyBalances, expandMovements, findShortage, monthlySummaries } from './balance';
+import { todayTokyo } from './dates';
 import {
   BusinessCalendar, JAPAN_HOLIDAY_RULES, describeHolidayRule, equinoxDay, holidayListForYear,
   holidaySetForYear, validateHolidayException, validateHolidayRule,
@@ -445,5 +446,13 @@ describe('card billing cycles (multiple cards, per-card planned amount)', () => 
     ]);
     expect(summary.paymentForecastYen).toBe(200_620);
     expect(summary.remainingYen).toBe(-50_620);
+  });
+});
+
+describe('todayTokyo', () => {
+  it('uses the Japan date during JST early morning', () => {
+    // 2027-01-01 00:30 JST = 2026-12-31 15:30 UTC
+    expect(todayTokyo(new Date('2026-12-31T15:30:00Z'))).toBe('2027-01-01');
+    expect(todayTokyo(new Date('2026-12-31T14:59:00Z'))).toBe('2026-12-31');
   });
 });

@@ -7,7 +7,7 @@ import {
   validateHolidayRule,
   generateOccurrences, isCardTerminated, isSameRecurrenceRule, lastDayOfMonth, merchantMatchesRule, monthlySummaries,
   occurrenceToTransaction, paymentNominalDateFor, planRegeneration, plannedYenForCycle,
-  previewAmountRevision, previewBulkImport, previewTermination, summarizeCycle, usageDedupeKey,
+  previewAmountRevision, previewBulkImport, previewTermination, summarizeCycle, todayTokyo, usageDedupeKey,
   type Account, type Card, type CardBillingCycle, type CardUsageItem, type HolidayException,
   type HolidayRule, type RecurrenceRule, type RecurringCardCharge,
   type Transaction,
@@ -79,7 +79,7 @@ async function loadAccounts(env: Env): Promise<Account[]> {
 async function loadTransactions(env: Env): Promise<Transaction[]> {
   return (await all(env.DB, 'SELECT * FROM transactions WHERE deleted_at IS NULL ORDER BY scheduled_date')).map(mapTx);
 }
-const today = (): string => new Date().toISOString().slice(0, 10);
+const today = (): string => todayTokyo();
 
 const mapHolidayRule = (r: Row): HolidayRule => ({
   id: String(r.id), name: String(r.name), ruleType: r.rule_type as HolidayRule['ruleType'],
@@ -1169,7 +1169,7 @@ app.post('/api/balance-checks', async (c) => {
   return c.json({ id, calculatedBalanceYen: calculated, differenceYen: difference }, 201);
 });
 app.get('/api/holidays', async (c) => {
-  const year = Number(c.req.query('year') ?? new Date().getFullYear());
+  const year = Number(c.req.query('year') ?? today().slice(0, 4));
   if (!Number.isInteger(year) || year < 1900 || year > 2200) {
     return c.json({ error: 'invalid_year', message: '年は1900〜2200で指定してください。' }, 400);
   }

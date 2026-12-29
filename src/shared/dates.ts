@@ -5,6 +5,11 @@ export const parseDate = (d: ISODate): Date => {
   return new Date(Date.UTC(y, m - 1, day));
 };
 export const formatDate = (date: Date): ISODate => date.toISOString().slice(0, 10);
+/** Today in Japan. Date-only arithmetic above is UTC-based and timezone-free;
+ * only "what day is it now" must use Asia/Tokyo, or JST 00:00-08:59 reads as
+ * the previous day. */
+export const todayTokyo = (now: Date = new Date()): ISODate =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tokyo' }).format(now);
 export const addDays = (d: ISODate, days: number): ISODate => {
   const date = parseDate(d);
   date.setUTCDate(date.getUTCDate() + days);

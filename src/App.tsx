@@ -4,7 +4,7 @@ import {
   JAPAN_HOLIDAY_RULES, WEEKDAY_NAMES, amountForDate, describeHolidayRule, generateOccurrences,
   holidayListForYear, monthEnd, monthlySummaries, occurrenceToTransaction, parseUsageText,
   previewAmountRevision, previewBulkImport, previewTermination, reviseTransactionAmounts,
-  summarizeCycle, terminateTransactions, validateHolidayException, validateHolidayRule, weekday,
+  summarizeCycle, terminateTransactions, todayTokyo, validateHolidayException, validateHolidayRule, weekday,
   type Account, type AmountRevisionPreview, type Card, type CardBillingCycle,
   type CardCycleSummary, type CardUsageItem, type HolidayEntry, type HolidayException,
   type HolidayRule, type HolidayRuleType, type RecurrenceRule,
@@ -23,7 +23,7 @@ type AmountRevisionResult = AmountRevisionPreview & {
 type View = 'home' | 'daily' | 'monthly' | 'card' | 'notice' | 'transfer' | 'entry' | 'rules' | 'reference' | 'accounts' | 'holidays';
 const yen = (n: number) => `${n < 0 ? '-' : ''}${Math.abs(n).toLocaleString()}円`;
 const signed = (n: number) => `${n > 0 ? '+' : ''}${yen(n)}`;
-const todayIso = () => new Date().toISOString().slice(0, 10);
+const todayIso = () => todayTokyo();
 // Money inputs accept commas, full-width digits and a trailing 円,
 // e.g. "438,935" / "４３８９３５" / "438935円" all parse to 438935.
 const parseYen = (v: string): number => {
@@ -1803,8 +1803,8 @@ function HolidayManager({ demoMode, notify, onChanged }: {
   const [rules, setRules] = useState<HolidayRule[]>([]);
   const [exceptions, setExceptions] = useState<HolidayException[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [year, setYear] = useState(new Date().getFullYear());
-  const [preview, setPreview] = useState<HolidayEntry[]>(() => holidayListForYear(new Date().getFullYear()));
+  const [year, setYear] = useState(Number(todayIso().slice(0, 4)));
+  const [preview, setPreview] = useState<HolidayEntry[]>(() => holidayListForYear(Number(todayIso().slice(0, 4))));
   // Rule form
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
